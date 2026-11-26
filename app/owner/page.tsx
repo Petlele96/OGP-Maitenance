@@ -11,6 +11,7 @@ import PaymentLinkActions from "./PaymentLinkActions";
 import { ToBeScheduledPanel, PaymentsDuePanel, CountCard, type ToBeScheduledItem, type PaymentsDueData } from "./BookingQueues";
 import IssuesTab from "./IssuesTab";
 import CustomerProfile from "./CustomerProfile";
+import AddBookingModal from "./AddBookingModal";
 import {
   CustomerFields,
   EMPTY_FORM,
@@ -134,6 +135,7 @@ export default function OwnerPage() {
   const [showCheckout, setShowCheckout] = useState(false);
   const [shownGroups, setShownGroups] = useState<CustomerGroup[]>(DEFAULT_GROUPS);
   const [showAddForm, setShowAddForm] = useState(false);
+  const [showAddBooking, setShowAddBooking] = useState(false);
   const [addForm, setAddForm] = useState<CustomerFormState>(EMPTY_FORM);
   const [addError, setAddError] = useState<string | null>(null);
   const [addSubmitting, setAddSubmitting] = useState(false);
@@ -347,6 +349,15 @@ export default function OwnerPage() {
           id={viewingCustomerId}
           onClose={() => setViewingCustomerId(null)}
           onChanged={refreshAfterProfileChange}
+        />
+      )}
+
+      {showAddBooking && (
+        <AddBookingModal
+          onClose={() => setShowAddBooking(false)}
+          onSaved={refreshAfterProfileChange}
+          onOpenCustomer={(id) => setViewingCustomerId(id)}
+          onUnauthorized={handleUnauthorized}
         />
       )}
 
@@ -628,12 +639,20 @@ export default function OwnerPage() {
 
       {tab === "customers" && (
         <>
-          <button
-            onClick={() => setShowAddForm((v) => !v)}
-            className="rounded-xl bg-brand-600 px-4 py-3 text-sm font-semibold text-white"
-          >
-            {showAddForm ? "Cancel" : "+ Add customer"}
-          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              onClick={() => setShowAddBooking(true)}
+              className="rounded-xl bg-brand-600 px-4 py-3 text-sm font-semibold text-white"
+            >
+              + Add booking
+            </button>
+            <button
+              onClick={() => setShowAddForm((v) => !v)}
+              className="rounded-xl border-2 border-brand-300 bg-white px-4 py-3 text-sm font-semibold text-brand-700"
+            >
+              {showAddForm ? "Cancel" : "+ Add customer"}
+            </button>
+          </div>
 
           {showAddForm && (
             <form onSubmit={handleCreate} className="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-brand-100">

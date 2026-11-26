@@ -5,6 +5,8 @@ import { groupByPhase } from "./sort";
 import { nextDebitDate } from "./billing";
 import { paymentDueDate, dueStatus, daysBetween, type PayAfterWhen } from "./payments";
 import { findIssueType, monthBounds, type IssueGps, type IssueStatus } from "./issues";
+import type { BookingSource } from "./manual-booking";
+import type { ManualPaymentOption } from "./booking-messages";
 import {
   toDateKey,
   visitDaysForSlotInMonth,
@@ -89,6 +91,8 @@ export interface SignupRow {
   paused_at: string | null;
   tracking_token: string;
   last_contacted_at: string | null;
+  /** Where the customer came from (null for customers from before this was recorded). */
+  source: BookingSource | null;
   created_at: string;
   updated_at: string;
 }
@@ -124,6 +128,9 @@ interface InsertSignupInput {
   paymentTiming: "pay_now" | "pay_after_service";
   /** Only for pay-after bookings: pay on the service day, or at month-end. */
   payAfterWhen: PayAfterWhen | null;
+  /** Defaults to "website": the website booking and signup flows never set it themselves. */
+  source?: BookingSource;
+  notes?: string | null;
 }
 
 /**
@@ -152,8 +159,8 @@ async function insertSignup(input: InsertSignupInput): Promise<SignupRow> {
   // terms_accepted_at is set unconditionally here, not passed in - the API route only
   // ever calls this after the zod schema has confirmed agreedToTerms === true.
   const { rows } = await getPool().query<SignupRow>(
-    `insert into signups (id, full_name, house_number, whatsapp_number, plan, amount, payfast_m_payment_id, service_slot, terms_accepted_at, phase, payment_status, scheduled_visit_date, next_service_date, routing_from, payment_timing, pay_after_when)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10, $11, $12::date, $13::date, $14, $15)
+    `insert into signups (id, full_name, house_number, whatsapp_number, plan, amount, payfast_m_payment_id, service_slot, terms_accepted_at, phase, payment_status, scheduled_visit_date, next_service_date, routing_from, payment_timing, pay_after_when, source, notes)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10, $11, $12::date, $13::date, $14, $15, $16, $17)
      returning *`,
     [
       id,
@@ -171,6 +178,8 @@ async function insertSignup(input: InsertSignupInput): Promise<SignupRow> {
       null,
       input.paymentTiming,
       input.payAfterWhen,
+      input.source ?? "website",
+      input.notes ?? null,
     ]
   );
   return rows[0];
@@ -191,6 +200,78 @@ export async function createBooking(
   input: Omit<InsertSignupInput, "paymentStatus" | "paymentTiming">
 ): Promise<SignupRow> {
   return insertSignup({ ...input, paymentStatus: "booked", paymentTiming: "pay_after_service" });
+}
+
+export interface ManualBookingInput {
+  fullName: string;
+  houseNumber: string;
+  whatsappNumber: string;
+  phase: number;
+  option: ManualPaymentOption;
+  source: BookingSource;
+  notes: string | null;
+}
+
+/**
+ * "Add booking" on the owner dashboard (a customer who enquired on WhatsApp). Goes through the same insertSignup as
+ * the website, and a monthly plan like the website's pay-after flow: booked, with no service day (so it lands in
+ * "To be scheduled"). Pay-later options are exactly createBooking. The card option is booked too - the website would
+ * send a card customer to PayFast on the spot, but here the customer pays from a link, and a payment link only works
+ * for a booked customer. It is "pay now" timing, so it never appears in the Payments due chase list.
+ */
+export async function createManualBooking(input: ManualBookingInput): Promise<SignupRow> {
+  const common = {
+    fullName: input.fullName,
+    houseNumber: input.houseNumber,
+    whatsappNumber: input.whatsappNumber,
+    plan: "monthly" as PlanId,
+    amount: PLANS.monthly.amount,
+    phase: input.phase,
+    source: input.source,
+    notes: input.notes,
+  };
+  if (input.option === "card") {
+    return insertSignup({ ...common, paymentStatus: "booked", paymentTiming: "pay_now", payAfterWhen: null });
+  }
+  return createBooking({ ...common, payAfterWhen: input.option });
+}
+
+export interface PhoneMatch {
+  id: string;
+  fullName: string;
+  houseNumber: string;
+  phase: number | null;
+  status: SignupRow["payment_status"];
+}
+
+/**
+ * Every customer on this number, whatever their status - active, booked, pending, failed, cancelled or archived,
+ * and whatever the plan. Broader than hasExistingSubscription (which only guards the website against a second
+ * active or booked subscription), because the owner should never create a second record for the same person.
+ * Compares the last nine digits, so a number saved in a different format still matches.
+ */
+export async function findCustomersByPhone(whatsappNumber: string): Promise<PhoneMatch[]> {
+  const last9 = whatsappNumber.replace(/\D/g, "").slice(-9);
+  if (last9.length < 9) return [];
+  const { rows } = await getPool().query<{
+    id: string;
+    full_name: string;
+    house_number: string;
+    phase: number | null;
+    payment_status: SignupRow["payment_status"];
+  }>(
+    `select id, full_name, house_number, phase, payment_status from signups
+     where right(regexp_replace(whatsapp_number, '\\D', '', 'g'), 9) = $1
+     order by created_at desc limit 5`,
+    [last9]
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    fullName: r.full_name,
+    houseNumber: r.house_number,
+    phase: r.phase,
+    status: r.payment_status,
+  }));
 }
 
 export async function getSignup(id: string): Promise<SignupRow | null> {
@@ -1404,6 +1485,8 @@ export interface CustomerRow {
   pausedAt: string | null;
   /** Days since booking, for a booked (awaiting payment) customer only - null for everyone else. */
   awaitingPaymentDays: number | null;
+  /** Where they came from (whatsapp, poster, ...). Null when it was not recorded. */
+  source: string | null;
   /** On the failed/overdue list (getFailedOrOverdueCustomers) - the same definition the dashboard uses. */
   overdue: boolean;
 }
@@ -1424,10 +1507,11 @@ export async function getAllCustomers(): Promise<CustomerRow[]> {
     scheduled_visit_date: string | null;
     notes: string | null;
     paused_at: string | null;
+    source: string | null;
     awaiting_days: number | null;
   }>(
     `select id, full_name, house_number, whatsapp_number, plan, payment_status, payment_method,
-            phase, service_slot, scheduled_visit_date::text, notes, paused_at,
+            phase, service_slot, scheduled_visit_date::text, notes, paused_at, source,
             case when payment_status = 'booked' then floor(extract(epoch from (now() - created_at)) / 86400)::int end as awaiting_days
      from signups
      order by created_at desc`
@@ -1446,6 +1530,7 @@ export async function getAllCustomers(): Promise<CustomerRow[]> {
     scheduledVisitDate: r.scheduled_visit_date,
     notes: r.notes,
     pausedAt: r.paused_at,
+    source: r.source,
     awaitingPaymentDays: r.awaiting_days,
     overdue: overdueIds.has(r.id),
   }));
@@ -2025,10 +2110,11 @@ export async function getCustomerDetail(id: string): Promise<CustomerRow | null>
     scheduled_visit_date: string | null;
     notes: string | null;
     paused_at: string | null;
+    source: string | null;
     awaiting_days: number | null;
   }>(
     `select id, full_name, house_number, whatsapp_number, plan, payment_status, payment_method,
-            phase, service_slot, scheduled_visit_date::text, notes, paused_at,
+            phase, service_slot, scheduled_visit_date::text, notes, paused_at, source,
             case when payment_status = 'booked' then floor(extract(epoch from (now() - created_at)) / 86400)::int end as awaiting_days
      from signups where id = $1`,
     [id]
@@ -2049,6 +2135,7 @@ export async function getCustomerDetail(id: string): Promise<CustomerRow | null>
     scheduledVisitDate: r.scheduled_visit_date,
     notes: r.notes,
     pausedAt: r.paused_at,
+    source: r.source,
     awaitingPaymentDays: r.awaiting_days,
     overdue,
   };

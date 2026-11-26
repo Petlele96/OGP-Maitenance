@@ -18,6 +18,8 @@ export interface CustomerRow {
   scheduledVisitDate: string | null;
   notes: string | null;
   pausedAt: string | null;
+  /** Where they came from (whatsapp, poster, ...). Null when it was not recorded. */
+  source: string | null;
   /** Days since booking - only for a booked (awaiting payment) customer, null otherwise. */
   awaitingPaymentDays: number | null;
   /** Failed or lapsed payment - same definition as the dashboard's overdue list. */

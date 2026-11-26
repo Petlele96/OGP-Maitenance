@@ -3,6 +3,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { buildWhatsAppChatLink, buildDateChangedLink } from "@/lib/site";
 import PaymentLinkActions from "./PaymentLinkActions";
+import { sourceLabel } from "@/lib/manual-booking";
 import { AWAITING_PAYMENT_FLAG_DAYS, type SkipOrMoveReason } from "@/lib/schedule";
 import {
   CustomerFields,
@@ -248,6 +249,7 @@ export default function CustomerProfile({
                 {data.customer.whatsappNumber}
               </a>
               <p className="mt-1 text-xs text-brand-400">{PAYMENT_METHOD_LABELS[data.customer.paymentMethod]}</p>
+              <p className="mt-1 text-xs text-brand-400">Source: {sourceLabel(data.customer.source)}</p>
               {data.customer.awaitingPaymentDays !== null &&
                 data.customer.awaitingPaymentDays > AWAITING_PAYMENT_FLAG_DAYS && (
                   <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800">

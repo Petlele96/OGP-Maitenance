@@ -339,3 +339,9 @@ alter table maintenance_issues add constraint maintenance_issues_gps_check check
   (gps_lat is null) = (gps_lng is null)
   and (gps_lat is null or (gps_lat between -90 and 90 and gps_lng between -180 and 180))
 );
+
+-- Where a customer came from, to see which channel converts best. Website sign-ups and manual bookings set it.
+-- Customers from before this column, and ones added by hand from the Customers tab, stay empty (shown as Not recorded).
+alter table signups add column if not exists source text;
+alter table signups drop constraint if exists signups_source_check;
+alter table signups add constraint signups_source_check check (source in ('whatsapp', 'poster', 'referral', 'website', 'walk_up', 'other'));
