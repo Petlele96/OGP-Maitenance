@@ -99,6 +99,11 @@ const CHECKOUT_FIELD_ORDER = [
 
 export interface CheckoutInput {
   signupId: string;
+  /**
+   * PayFast m_payment_id. Defaults to the signup id. A one-off or restart link passes its own payment_requests id,
+   * so the notification is matched to that request (custom_str1 still carries the signup id).
+   */
+  paymentId?: string;
   fullName: string;
   whatsappNumber: string;
   plan: Plan;
@@ -138,7 +143,7 @@ export function buildCheckoutFields(input: CheckoutInput): CheckoutResult {
     name_first: first,
     name_last: last,
     cell_number: input.whatsappNumber,
-    m_payment_id: input.signupId,
+    m_payment_id: input.paymentId ?? input.signupId,
     amount: input.plan.amount.toFixed(2),
     item_name: input.plan.itemName,
     item_description: input.plan.itemDescription,

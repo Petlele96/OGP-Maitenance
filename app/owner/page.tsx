@@ -13,6 +13,14 @@ import IssuesTab from "./IssuesTab";
 import CustomerProfile from "./CustomerProfile";
 import AddBookingModal from "./AddBookingModal";
 import {
+  BillingAlerts,
+  PaymentFailedPanel,
+  ReconciliationPanel,
+  type HeldPaymentItem,
+  type PayfastActionItem,
+  type PaymentFailedItem,
+} from "./BillingPanels";
+import {
   CustomerFields,
   EMPTY_FORM,
   PLAN_LABELS,
@@ -92,6 +100,9 @@ interface DashboardData {
   paymentsDue: PaymentsDueData;
   issues: { urgentOpen: number; flagged: number };
   bookedCustomers: BookedCustomer[];
+  paymentFailed: PaymentFailedItem[];
+  heldPayments: HeldPaymentItem[];
+  payfastActions: PayfastActionItem[];
 }
 
 interface MessageCentreCustomer {
@@ -368,6 +379,15 @@ export default function OwnerPage() {
         </button>
       </header>
 
+      {data && (
+        <BillingAlerts
+          held={data.heldPayments}
+          actions={data.payfastActions}
+          onChanged={refreshAfterProfileChange}
+          onView={setViewingCustomerId}
+        />
+      )}
+
       <div className="grid grid-cols-4 gap-1 rounded-xl bg-white p-1 shadow-sm ring-1 ring-brand-100">
         {(
           [
@@ -399,6 +419,8 @@ export default function OwnerPage() {
         <>
           <ToBeScheduledPanel items={data.toBeScheduled} onChanged={loadDashboard} onView={setViewingCustomerId} />
           <PaymentsDuePanel data={data.paymentsDue} onChanged={loadDashboard} onView={setViewingCustomerId} />
+          <PaymentFailedPanel rows={data.paymentFailed} onChanged={loadDashboard} onView={setViewingCustomerId} />
+          <ReconciliationPanel onChanged={refreshAfterProfileChange} onView={setViewingCustomerId} />
 
           <button onClick={() => setTab("issues")} className="text-left">
             <CountCard

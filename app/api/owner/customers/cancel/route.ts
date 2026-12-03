@@ -1,25 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
-import { z } from "zod";
-import { isAuthorized } from "@/lib/owner-auth";
-import { ownerCancelSignup } from "@/lib/db";
+import { readSignupId } from "@/lib/owner-route";
+import { cancelCustomer } from "@/lib/subscription-control";
+import { liveControlDeps } from "@/lib/payfast-control";
 
 export const runtime = "nodejs";
 
-const schema = z.object({ signupId: z.string().uuid() });
-
+/**
+ * Cancel a customer. A live PayFast subscription is cancelled at PayFast first, and the customer is only marked
+ * cancelled here once PayFast confirms. If PayFast does not confirm, they are left as they were, flagged, and the
+ * error comes back for the owner to see.
+ */
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid request" }, { status: 400 });
-  }
-
-  const parsed = schema.safeParse(body);
-  if (!parsed.success) return NextResponse.json({ error: "Missing signupId" }, { status: 400 });
-
-  await ownerCancelSignup(parsed.data.signupId);
-  return NextResponse.json({ ok: true });
+  const input = await readSignupId(req);
+  if (input instanceof NextResponse) return input;
+  const result = await cancelCustomer(input.signupId, liveControlDeps());
+  if (!result.ok) return NextResponse.json({ error: result.error, flagged: result.flagged }, { status: result.flagged ? 502 : 409 });
+  return NextResponse.json(result);
 }

@@ -8,7 +8,9 @@
     "start": "next start",
     "lint": "next lint",
     "db:migrate": "node scripts/migrate.mjs",
-    "test": "node --import tsx --test tests/*.test.ts"
+    "test": "node --import tsx --test tests/*.test.ts",
+    "test:db": "tsx --env-file=.env.local tests/db/billing.db-test.ts",
+    "payfast:sandbox": "tsx --env-file-if-exists=.env.sandbox scripts/payfast-sandbox-test.ts"
   },
   "dependencies": {
     "next": "^14.2.15",

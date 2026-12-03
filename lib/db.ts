@@ -7,6 +7,9 @@ import { paymentDueDate, dueStatus, daysBetween, type PayAfterWhen } from "./pay
 import { findIssueType, monthBounds, type IssueGps, type IssueStatus } from "./issues";
 import type { BookingSource } from "./manual-booking";
 import type { ManualPaymentOption } from "./booking-messages";
+import { billingBlockReason, type BillingState } from "./billing-guard";
+import type { ControlledCustomer, ControlStore } from "./subscription-control";
+import type { ReconLocal } from "./reconcile";
 import {
   toDateKey,
   visitDaysForSlotInMonth,
@@ -93,6 +96,13 @@ export interface SignupRow {
   last_contacted_at: string | null;
   /** Where the customer came from (null for customers from before this was recorded). */
   source: BookingSource | null;
+  payfast_action_pending: "cancel" | "pause" | null;
+  payfast_action_error: string | null;
+  payfast_action_failed_at: string | null;
+  payfast_subscription_ended_at: string | null;
+  resume_requested_at: string | null;
+  payment_failed_first_at: string | null;
+  payment_failed_reason: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -325,7 +335,7 @@ export async function generatePaymentLink(signupId: string): Promise<PaymentLink
          payment_link_expires_at = now() + interval '7 days',
          payment_link_sent_at = now(),
          updated_at = now()
-     where id = $1 and payment_status = 'booked'
+     where id = $1 and payment_status = 'booked' and paused_at is null and payfast_action_pending is null
      returning payment_link_token, payment_link_expires_at::text, full_name, whatsapp_number, plan`,
     [signupId, token]
   );
@@ -346,6 +356,8 @@ export async function activateSignup(id: string, subscriptionToken: string | nul
          start_date = coalesce(start_date, (now() at time zone 'Africa/Johannesburg')::date),
          payfast_subscription_token = coalesce($2, payfast_subscription_token),
          last_payment_failed_at = null,
+         payment_failed_first_at = null,
+         payment_failed_reason = null,
          updated_at = now()
      where id = $1`,
     [id, subscriptionToken]
@@ -364,10 +376,15 @@ export async function markSignupFailed(id: string): Promise<void> {
  * change payment_status - they stay 'active' (still on the /ops schedule, still get
  * serviced) but show up on the owner dashboard's chase list via last_payment_failed_at.
  */
-export async function markPaymentFailed(id: string): Promise<void> {
+export async function markPaymentFailed(id: string, reason: string | null = null): Promise<void> {
   await getPool().query(
-    "update signups set last_payment_failed_at = now(), updated_at = now() where id = $1 and payment_status = 'active'",
-    [id]
+    `update signups
+     set last_payment_failed_at = now(),
+         payment_failed_first_at = coalesce(payment_failed_first_at, now()),
+         payment_failed_reason = coalesce($2, payment_failed_reason),
+         updated_at = now()
+     where id = $1 and payment_status = 'active'`,
+    [id, reason]
   );
 }
 
@@ -375,7 +392,9 @@ export async function markPaymentFailed(id: string): Promise<void> {
 export async function cancelSignup(id: string): Promise<void> {
   await getPool().query(
     `update signups
-     set payment_status = 'cancelled', cancelled_at = now(), updated_at = now()
+     set payment_status = 'cancelled', cancelled_at = now(), payfast_subscription_ended_at = now(),
+         payfast_action_pending = null, payfast_action_error = null, payfast_action_failed_at = null,
+         resume_requested_at = null, updated_at = now()
      where id = $1 and payment_status = 'active'`,
     [id]
   );
@@ -1299,6 +1318,11 @@ export interface ToBeScheduledCustomer {
   trackingToken: string;
   /** Whole days since they booked - the "waiting on me" clock. */
   waitingDays: number;
+  /**
+   * Resumed after a pause and not paid yet: still paused underneath, so on no route, until the new subscription's
+   * first payment lands. Shown with an Unpaid marker, never with a date picker.
+   */
+  resumedUnpaid: boolean;
 }
 
 /** Booked customers waiting on the owner for a service date, longest-waiting first. */
@@ -1314,13 +1338,16 @@ export async function getToBeScheduled(): Promise<ToBeScheduledCustomer[]> {
     welcomed: boolean;
     tracking_token: string;
     waiting_days: number;
+    resumed_unpaid: boolean;
   }>(
     `select id, full_name, house_number, whatsapp_number, phase, payment_status, payment_timing,
             welcomed_at is not null as welcomed, tracking_token,
-            floor(extract(epoch from (now() - created_at)) / 86400)::int as waiting_days
+            floor(extract(epoch from (now() - coalesce(resume_requested_at, created_at))) / 86400)::int as waiting_days,
+            resume_requested_at is not null as resumed_unpaid
      from signups
-     where ${TO_BE_SCHEDULED_WHERE}
-     order by created_at asc`
+     where (${TO_BE_SCHEDULED_WHERE} and resume_requested_at is null)
+        or (payment_status = 'active' and paused_at is not null and resume_requested_at is not null)
+     order by coalesce(resume_requested_at, created_at) asc`
   );
   return rows.map((r) => ({
     id: r.id,
@@ -1333,6 +1360,7 @@ export async function getToBeScheduled(): Promise<ToBeScheduledCustomer[]> {
     welcomed: r.welcomed,
     trackingToken: r.tracking_token,
     waitingDays: r.waiting_days,
+    resumedUnpaid: r.resumed_unpaid,
   }));
 }
 
@@ -2944,4 +2972,398 @@ export async function getIssuesForMonth(month: string): Promise<IssueReportRow[]
     [from, to]
   );
   return rows.map((r) => ({ ...toIssueItem(r), thumb: r.thumb }));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Billing safety: cancel/pause through PayFast, resume, Payment failed, one-off and restart links, held payments,
+// reconciliation. The rules themselves are in lib/billing-guard.ts, lib/subscription-control.ts and lib/reconcile.ts.
+// ---------------------------------------------------------------------------------------------------------------
+
+export function billingStateOf(r: Pick<SignupRow, "payment_status" | "paused_at" | "resume_requested_at" | "payfast_action_pending">): BillingState {
+  return {
+    status: r.payment_status,
+    paused: r.paused_at !== null,
+    resumeRequested: r.resume_requested_at !== null,
+    pendingAction: r.payfast_action_pending,
+  };
+}
+
+async function getControlledCustomer(id: string): Promise<ControlledCustomer | null> {
+  const row = await getSignup(id);
+  if (!row) return null;
+  return {
+    id: row.id,
+    ...billingStateOf(row),
+    token: row.payfast_subscription_token,
+    subscriptionEnded: row.payfast_subscription_ended_at !== null,
+  };
+}
+
+/** The database side of lib/subscription-control.ts. */
+export const controlStore: ControlStore = {
+  get: getControlledCustomer,
+  async markCancelled(id, subscriptionStopped) {
+    await getPool().query(
+      `update signups
+       set payment_status = 'cancelled', cancelled_at = coalesce(cancelled_at, now()),
+           payfast_subscription_ended_at = case when $2 then now() else payfast_subscription_ended_at end,
+           payfast_action_pending = null, payfast_action_error = null, payfast_action_failed_at = null,
+           resume_requested_at = null, updated_at = now()
+       where id = $1`,
+      [id, subscriptionStopped]
+    );
+  },
+  async markPaused(id, subscriptionStopped) {
+    await getPool().query(
+      `update signups
+       set paused_at = coalesce(paused_at, now()), resume_requested_at = null,
+           payfast_subscription_ended_at = case when $2 then now() else payfast_subscription_ended_at end,
+           payfast_action_pending = null, payfast_action_error = null, payfast_action_failed_at = null,
+           updated_at = now()
+       where id = $1 and payment_status = 'active'`,
+      [id, subscriptionStopped]
+    );
+  },
+  async flagFailed(id, action, error) {
+    await getPool().query(
+      `update signups
+       set payfast_action_pending = $2, payfast_action_error = $3, payfast_action_failed_at = now(), updated_at = now()
+       where id = $1`,
+      [id, action, error.slice(0, 1000)]
+    );
+  },
+};
+
+/**
+ * Resume on tap, for a customer whose PayFast subscription was cancelled when they paused: they stay paused
+ * underneath (on no route) and show in To be scheduled marked unpaid, until the new subscription's first payment
+ * lands. Returns false if they are not an active, paused customer with nothing waiting on PayFast.
+ */
+export async function requestResume(id: string): Promise<boolean> {
+  const { rowCount } = await getPool().query(
+    `update signups set resume_requested_at = coalesce(resume_requested_at, now()), updated_at = now()
+     where id = $1 and payment_status = 'active' and paused_at is not null and payfast_action_pending is null`,
+    [id]
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/** The new subscription is paid: off pause, back on their route from today. */
+async function completeResume(id: string): Promise<void> {
+  await resumeSignup(id);
+  await getPool().query("update signups set resume_requested_at = null where id = $1", [id]);
+}
+
+export type PaymentRequestKind = "once_off" | "restart";
+
+export interface PaymentRequest {
+  id: string;
+  signupId: string;
+  kind: PaymentRequestKind;
+  token: string;
+  amount: number;
+  expiresAt: string;
+  paidAt: string | null;
+}
+
+function toPaymentRequest(r: {
+  id: string;
+  signup_id: string;
+  kind: PaymentRequestKind;
+  token: string;
+  amount: string;
+  expires_at: string;
+  paid_at: string | null;
+}): PaymentRequest {
+  return {
+    id: r.id,
+    signupId: r.signup_id,
+    kind: r.kind,
+    token: r.token,
+    amount: Number(r.amount),
+    expiresAt: r.expires_at,
+    paidAt: r.paid_at,
+  };
+}
+
+/** A fresh 7-day link. The amount is the plan price, which is what the PayFast notification is checked against. */
+export async function createPaymentRequest(signupId: string, kind: PaymentRequestKind): Promise<PaymentRequest | null> {
+  const signup = await getSignup(signupId);
+  if (!signup || !isSubscriberPlan(signup.plan)) return null;
+  const { rows } = await getPool().query(
+    `insert into payment_requests (signup_id, kind, token, amount, expires_at)
+     values ($1, $2, $3, $4, now() + interval '7 days')
+     returning id, signup_id, kind, token, amount::text, expires_at::text, paid_at::text`,
+    [signupId, kind, randomUUID(), PLANS[signup.plan].amount]
+  );
+  return toPaymentRequest(rows[0]);
+}
+
+export async function getPaymentRequestByToken(token: string): Promise<PaymentRequest | null> {
+  const { rows } = await getPool().query(
+    "select id, signup_id, kind, token, amount::text, expires_at::text, paid_at::text from payment_requests where token = $1",
+    [token]
+  );
+  return rows[0] ? toPaymentRequest(rows[0]) : null;
+}
+
+/** For the PayFast notification: a one-off or restart checkout uses the request id as its m_payment_id. */
+export async function getPaymentRequestById(id: string): Promise<PaymentRequest | null> {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return null;
+  const { rows } = await getPool().query(
+    "select id, signup_id, kind, token, amount::text, expires_at::text, paid_at::text from payment_requests where id = $1",
+    [id]
+  );
+  return rows[0] ? toPaymentRequest(rows[0]) : null;
+}
+
+export async function markPaymentRequestPaid(id: string): Promise<void> {
+  await getPool().query("update payment_requests set paid_at = coalesce(paid_at, now()) where id = $1", [id]);
+}
+
+/** A one-off payment settled the failed debit: clear Payment failed. Status and subscription are not touched. */
+export async function clearPaymentFailed(signupId: string): Promise<void> {
+  await getPool().query(
+    `update signups set last_payment_failed_at = null, payment_failed_first_at = null, payment_failed_reason = null,
+            updated_at = now()
+     where id = $1`,
+    [signupId]
+  );
+}
+
+/** A new subscription is live: store its token, clear the ended marker, failure flags and any pause. */
+export async function activateRestart(signupId: string, token: string | null): Promise<void> {
+  const row = await getSignup(signupId);
+  await activateSignup(signupId, token);
+  await getPool().query("update signups set payfast_subscription_ended_at = null where id = $1", [signupId]);
+  if (row?.paused_at) await completeResume(signupId);
+}
+
+export interface HeldPayment {
+  id: string;
+  signupId: string;
+  fullName: string;
+  houseNumber: string;
+  phase: number | null;
+  whatsappNumber: string;
+  amount: number;
+  customerState: string;
+  receivedAt: string;
+}
+
+/** Money for someone we must not bill. Recorded once per PayFast payment, however often PayFast repeats the ITN. */
+export async function holdPayment(signupId: string, amount: number, pfPaymentId: string | null, customerState: string): Promise<void> {
+  await getPool().query(
+    `insert into held_payments (signup_id, amount, pf_payment_id, customer_state)
+     values ($1, $2, $3, $4)
+     on conflict (pf_payment_id) do nothing`,
+    [signupId, amount, pfPaymentId, customerState]
+  );
+}
+
+export async function getUnresolvedHeldPayments(signupId?: string): Promise<HeldPayment[]> {
+  const { rows } = await getPool().query<{
+    id: string;
+    signup_id: string;
+    full_name: string;
+    house_number: string;
+    phase: number | null;
+    whatsapp_number: string;
+    amount: string;
+    customer_state: string;
+    received_at: string;
+  }>(
+    `select h.id, h.signup_id, s.full_name, s.house_number, s.phase, s.whatsapp_number, h.amount::text,
+            h.customer_state, h.received_at::text
+     from held_payments h join signups s on s.id = h.signup_id
+     where h.resolved_at is null and ($1::uuid is null or h.signup_id = $1::uuid)
+     order by h.received_at asc`,
+    [signupId ?? null]
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    signupId: r.signup_id,
+    fullName: r.full_name,
+    houseNumber: r.house_number,
+    phase: r.phase,
+    whatsappNumber: r.whatsapp_number,
+    amount: Number(r.amount),
+    customerState: r.customer_state,
+    receivedAt: r.received_at,
+  }));
+}
+
+/**
+ * The owner deals with a held payment. "restored" puts the customer back to active and unpaused (they are serviced
+ * again - with no live PayFast subscription they then show in reconciliation until a restart link is paid).
+ * "refunded" and "handled" only close the alert: the refund itself is done in PayFast.
+ */
+export async function resolveHeldPayment(id: string, resolution: "restored" | "refunded" | "handled"): Promise<boolean> {
+  const { rows } = await getPool().query<{ signup_id: string }>(
+    `update held_payments set resolved_at = now(), resolution = $2
+     where id = $1 and resolved_at is null returning signup_id`,
+    [id, resolution]
+  );
+  if (!rows[0]) return false;
+  if (resolution === "restored") {
+    const signupId = rows[0].signup_id;
+    await getPool().query(
+      `update signups
+       set payment_status = 'active', cancelled_at = null, resume_requested_at = null,
+           start_date = coalesce(start_date, (now() at time zone 'Africa/Johannesburg')::date), updated_at = now()
+       where id = $1`,
+      [signupId]
+    );
+    await resumeSignup(signupId);
+    // Every other held payment for the same customer is now settled by the same decision.
+    await getPool().query(
+      "update held_payments set resolved_at = now(), resolution = 'restored' where signup_id = $1 and resolved_at is null",
+      [signupId]
+    );
+  }
+  return true;
+}
+
+export interface PaymentFailedCustomer {
+  id: string;
+  fullName: string;
+  houseNumber: string;
+  phase: number | null;
+  whatsappNumber: string;
+  /** What they owe: one billing period at their plan price. */
+  amount: number;
+  firstFailedOn: string;
+  daysSince: number;
+  reason: string | null;
+  lastLinkSentAt: string | null;
+}
+
+/** Active customers whose PayFast debit failed and has not been settled. Never archived automatically. */
+export async function getPaymentFailedCustomers(): Promise<PaymentFailedCustomer[]> {
+  const { rows } = await getPool().query<{
+    id: string;
+    full_name: string;
+    house_number: string;
+    phase: number | null;
+    whatsapp_number: string;
+    plan: PlanId;
+    first_failed_on: string;
+    days_since: number;
+    reason: string | null;
+    last_link_sent_at: string | null;
+  }>(
+    `select s.id, s.full_name, s.house_number, s.phase, s.whatsapp_number, s.plan,
+            (coalesce(s.payment_failed_first_at, s.last_payment_failed_at) at time zone 'Africa/Johannesburg')::date::text as first_failed_on,
+            ((now() at time zone 'Africa/Johannesburg')::date
+              - (coalesce(s.payment_failed_first_at, s.last_payment_failed_at) at time zone 'Africa/Johannesburg')::date) as days_since,
+            s.payment_failed_reason as reason,
+            (select max(r.created_at)::text from payment_requests r where r.signup_id = s.id and r.kind = 'once_off') as last_link_sent_at
+     from signups s
+     where s.payment_status = 'active' and s.last_payment_failed_at is not null
+     order by coalesce(s.payment_failed_first_at, s.last_payment_failed_at) asc`
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    fullName: r.full_name,
+    houseNumber: r.house_number,
+    phase: r.phase,
+    whatsappNumber: r.whatsapp_number,
+    amount: PLANS[r.plan]?.amount ?? 0,
+    firstFailedOn: r.first_failed_on,
+    daysSince: Number(r.days_since),
+    reason: r.reason,
+    lastLinkSentAt: r.last_link_sent_at,
+  }));
+}
+
+export interface PendingPayfastAction {
+  id: string;
+  fullName: string;
+  houseNumber: string;
+  action: "cancel" | "pause";
+  error: string | null;
+  failedAt: string;
+}
+
+export async function getPendingPayfastActions(): Promise<PendingPayfastAction[]> {
+  const { rows } = await getPool().query<{
+    id: string;
+    full_name: string;
+    house_number: string;
+    payfast_action_pending: "cancel" | "pause";
+    payfast_action_error: string | null;
+    payfast_action_failed_at: string;
+  }>(
+    `select id, full_name, house_number, payfast_action_pending, payfast_action_error, payfast_action_failed_at::text
+     from signups where payfast_action_pending is not null order by payfast_action_failed_at asc`
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    fullName: r.full_name,
+    houseNumber: r.house_number,
+    action: r.payfast_action_pending,
+    error: r.payfast_action_error,
+    failedAt: r.payfast_action_failed_at,
+  }));
+}
+
+export interface BillingDetails {
+  blockReason: string | null;
+  pendingAction: "cancel" | "pause" | null;
+  actionError: string | null;
+  actionFailedAt: string | null;
+  hasPayfastSubscription: boolean;
+  subscriptionEndedAt: string | null;
+  resumeRequestedAt: string | null;
+  paymentFailedFirstAt: string | null;
+  paymentFailedReason: string | null;
+  heldPayments: HeldPayment[];
+  /** A restart link can be sent: an active PayFast customer whose subscription is broken, ended, or waiting on a resume. */
+  canRestart: boolean;
+}
+
+export async function getBillingDetails(id: string): Promise<BillingDetails | null> {
+  const s = await getSignup(id);
+  if (!s) return null;
+  const state = billingStateOf(s);
+  const blockReason = billingBlockReason(state);
+  const subscriber = isSubscriberPlan(s.plan) && s.payment_method === "payfast";
+  const broken =
+    s.payfast_subscription_token === null || s.payfast_subscription_ended_at !== null || s.last_payment_failed_at !== null;
+  return {
+    blockReason,
+    pendingAction: s.payfast_action_pending,
+    actionError: s.payfast_action_error,
+    actionFailedAt: s.payfast_action_failed_at,
+    hasPayfastSubscription: s.payfast_subscription_token !== null && s.payfast_subscription_ended_at === null,
+    subscriptionEndedAt: s.payfast_subscription_ended_at,
+    resumeRequestedAt: s.resume_requested_at,
+    paymentFailedFirstAt: s.payment_failed_first_at ?? s.last_payment_failed_at,
+    paymentFailedReason: s.payment_failed_reason,
+    heldPayments: await getUnresolvedHeldPayments(id),
+    canRestart: subscriber && s.payment_status === "active" && blockReason === null && (broken || s.resume_requested_at !== null),
+  };
+}
+
+/** Everyone whose PayFast state is worth checking: anyone with a token, and any active PayFast subscriber. */
+export async function getReconciliationCandidates(): Promise<ReconLocal[]> {
+  const { rows } = await getPool().query<SignupRow>(
+    `select * from signups
+     where payfast_subscription_token is not null
+        or payfast_action_pending is not null
+        or resume_requested_at is not null
+        or (payment_status = 'active' and payment_method = 'payfast' and plan <> 'once-off')
+     order by full_name asc`
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    fullName: r.full_name,
+    houseNumber: r.house_number,
+    phase: r.phase,
+    plan: r.plan,
+    paymentMethod: r.payment_method,
+    ...billingStateOf(r),
+    token: r.payfast_subscription_token,
+    subscriptionEnded: r.payfast_subscription_ended_at !== null,
+  }));
 }

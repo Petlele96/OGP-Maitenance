@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isAuthorized } from "@/lib/owner-auth";
-import { getCustomerDetail, getCustomerHistory, getPaymentHistory } from "@/lib/db";
+import { getBillingDetails, getCustomerDetail, getCustomerHistory, getPaymentHistory } from "@/lib/db";
 
 export const runtime = "nodejs";
 
@@ -14,6 +14,6 @@ export async function GET(req: NextRequest) {
   const customer = await getCustomerDetail(id);
   if (!customer) return NextResponse.json({ error: "Customer not found" }, { status: 404 });
 
-  const [history, payments] = await Promise.all([getCustomerHistory(id), getPaymentHistory(id)]);
-  return NextResponse.json({ customer, history, payments });
+  const [history, payments, billing] = await Promise.all([getCustomerHistory(id), getPaymentHistory(id), getBillingDetails(id)]);
+  return NextResponse.json({ customer, history, payments, billing });
 }

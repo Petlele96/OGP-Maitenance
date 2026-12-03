@@ -16,6 +16,9 @@ import {
   getOverdueClients,
   getPendingReviewCount,
   getIssueCounts,
+  getPaymentFailedCustomers,
+  getUnresolvedHeldPayments,
+  getPendingPayfastActions,
 } from "@/lib/db";
 import { nowInJohannesburg, toDateKey } from "@/lib/schedule";
 
@@ -50,6 +53,9 @@ export async function GET(req: NextRequest) {
     toBeScheduled,
     paymentsDue,
     issueCounts,
+    paymentFailed,
+    heldPayments,
+    payfastActions,
   ] = await Promise.all([
     getActiveCustomerCounts(),
     getOnceOffJobsThisMonth(),
@@ -65,7 +71,12 @@ export async function GET(req: NextRequest) {
     getToBeScheduled(),
     getPaymentsDue(toDateKey(nowInJohannesburg())),
     getIssueCounts(),
+    getPaymentFailedCustomers(),
+    getUnresolvedHeldPayments(),
+    getPendingPayfastActions(),
   ]);
+  // Failed debits have their own Payment failed list, so they are not listed twice.
+  const paymentFailedIds = new Set(paymentFailed.map((p) => p.id));
 
   const now = nowInJohannesburg();
   const base = siteUrl(req);
@@ -106,7 +117,10 @@ export async function GET(req: NextRequest) {
     },
     onceOffJobsThisMonth,
     revenueThisMonth,
-    failedOrOverdue,
+    failedOrOverdue: failedOrOverdue.filter((c) => !paymentFailedIds.has(c.id)),
+    paymentFailed,
+    heldPayments,
+    payfastActions,
     cancellationsThisMonth,
     completion,
     unwelcomedCustomers: unwelcomed,
@@ -126,6 +140,7 @@ export async function GET(req: NextRequest) {
       welcomed: c.welcomed,
       trackingUrl: `${base}/track/${c.trackingToken}`,
       waitingDays: c.waitingDays,
+      resumedUnpaid: c.resumedUnpaid,
     })),
     issues: issueCounts,
     paymentsDue: {

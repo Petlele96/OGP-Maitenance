@@ -1,25 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
-import { z } from "zod";
-import { isAuthorized } from "@/lib/owner-auth";
-import { pauseSignup } from "@/lib/db";
+import { readSignupId } from "@/lib/owner-route";
+import { pauseCustomer } from "@/lib/subscription-control";
+import { liveControlDeps } from "@/lib/payfast-control";
 
 export const runtime = "nodejs";
 
-const schema = z.object({ signupId: z.string().uuid() });
-
+/**
+ * Pause a customer. Their PayFast subscription is cancelled (not paused at PayFast, so nothing can quietly resume
+ * billing), and they are only marked paused once PayFast confirms. Resuming later starts a new subscription.
+ */
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid request" }, { status: 400 });
-  }
-
-  const parsed = schema.safeParse(body);
-  if (!parsed.success) return NextResponse.json({ error: "Missing signupId" }, { status: 400 });
-
-  await pauseSignup(parsed.data.signupId);
-  return NextResponse.json({ ok: true });
+  const input = await readSignupId(req);
+  if (input instanceof NextResponse) return input;
+  const result = await pauseCustomer(input.signupId, liveControlDeps());
+  if (!result.ok) return NextResponse.json({ error: result.error, flagged: result.flagged }, { status: result.flagged ? 502 : 409 });
+  return NextResponse.json(result);
 }

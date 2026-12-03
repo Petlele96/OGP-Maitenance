@@ -345,3 +345,57 @@ alter table maintenance_issues add constraint maintenance_issues_gps_check check
 alter table signups add column if not exists source text;
 alter table signups drop constraint if exists signups_source_check;
 alter table signups add constraint signups_source_check check (source in ('whatsapp', 'poster', 'referral', 'website', 'walk_up', 'other'));
+
+-- Billing safety. Cancel and pause now go through PayFast first. When PayFast does not confirm, the customer is left as
+-- they were and payfast_action_pending says which action is waiting (cancel or pause), with PayFast's error and when.
+alter table signups add column if not exists payfast_action_pending text;
+alter table signups drop constraint if exists signups_payfast_action_pending_check;
+alter table signups add constraint signups_payfast_action_pending_check check (payfast_action_pending in ('cancel', 'pause'));
+alter table signups add column if not exists payfast_action_error text;
+alter table signups add column if not exists payfast_action_failed_at timestamptz;
+-- Set when we cancelled this customer's PayFast subscription (on cancel or pause). The token is kept for the record.
+-- A new subscription (a restart) clears it.
+alter table signups add column if not exists payfast_subscription_ended_at timestamptz;
+-- A paused customer the owner has resumed. They stay paused (off every route) until the new subscription is paid,
+-- and show in To be scheduled marked unpaid.
+alter table signups add column if not exists resume_requested_at timestamptz;
+-- Payment failed: the first failure is kept while PayFast retries (last_payment_failed_at is the latest one).
+alter table signups add column if not exists payment_failed_first_at timestamptz;
+alter table signups add column if not exists payment_failed_reason text;
+update signups set payment_failed_first_at = last_payment_failed_at
+  where payment_failed_first_at is null and last_payment_failed_at is not null;
+
+-- One-off payment links (for a failed debit) and restart links (a new subscription), each its own PayFast
+-- m_payment_id so the notification is matched back to the request. Expire after 7 days like every other link.
+create table if not exists payment_requests (
+  id uuid primary key default gen_random_uuid(),
+  signup_id uuid not null references signups(id) on delete cascade,
+  kind text not null check (kind in ('once_off', 'restart')),
+  token text not null unique,
+  amount numeric(10, 2) not null,
+  expires_at timestamptz not null,
+  created_at timestamptz not null default now(),
+  paid_at timestamptz
+);
+create index if not exists payment_requests_signup_id_idx on payment_requests (signup_id);
+alter table payment_requests enable row level security;
+drop policy if exists "deny_anonymous_access" on payment_requests;
+create policy "deny_anonymous_access" on payment_requests for all to anon, authenticated using (false);
+
+-- Money PayFast took from someone we must not bill (cancelled, paused or archived). The payment is recorded as usual
+-- and the customer is not reactivated. Each one stays on the main dashboard until the owner restores the customer,
+-- refunds them in PayFast, or marks it handled.
+create table if not exists held_payments (
+  id uuid primary key default gen_random_uuid(),
+  signup_id uuid not null references signups(id) on delete cascade,
+  amount numeric(10, 2) not null,
+  pf_payment_id text unique,
+  customer_state text not null,
+  received_at timestamptz not null default now(),
+  resolved_at timestamptz,
+  resolution text check (resolution in ('restored', 'refunded', 'handled'))
+);
+create index if not exists held_payments_unresolved_idx on held_payments (signup_id) where resolved_at is null;
+alter table held_payments enable row level security;
+drop policy if exists "deny_anonymous_access" on held_payments;
+create policy "deny_anonymous_access" on held_payments for all to anon, authenticated using (false);

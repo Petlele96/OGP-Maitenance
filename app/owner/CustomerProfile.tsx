@@ -3,6 +3,8 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { buildWhatsAppChatLink, buildDateChangedLink } from "@/lib/site";
 import PaymentLinkActions from "./PaymentLinkActions";
+import BillingBox, { type BillingDetails } from "./BillingBox";
+import { LinkResult } from "./BillingPanels";
 import { sourceLabel } from "@/lib/manual-booking";
 import { AWAITING_PAYMENT_FLAG_DAYS, type SkipOrMoveReason } from "@/lib/schedule";
 import {
@@ -36,6 +38,7 @@ interface ProfileData {
   customer: CustomerRow;
   history: HistoryEntry[];
   payments: PaymentEntry[];
+  billing: BillingDetails | null;
 }
 
 function recordContact(signupId: string) {
@@ -63,6 +66,7 @@ export default function CustomerProfile({
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [resumeLink, setResumeLink] = useState<Parameters<typeof LinkResult>[0]["bundle"] | null>(null);
 
   const [moveDate, setMoveDate] = useState("");
   const [moveError, setMoveError] = useState<string | null>(null);
@@ -112,13 +116,51 @@ export default function CustomerProfile({
 
   async function handlePauseResume() {
     if (!data) return;
+    setActionError(null);
+    if (data.customer.pausedAt) {
+      // Resume. When their PayFast subscription was cancelled at the pause, this opens WhatsApp with a restart link.
+      setActionBusy(true);
+      const tab = window.open("", "_blank");
+      const res = await fetch("/api/owner/customers/resume", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ signupId: id }),
+      }).catch(() => null);
+      const json = res ? await res.json().catch(() => ({})) : {};
+      setActionBusy(false);
+      if (!res || !res.ok) {
+        tab?.close();
+        setActionError(json.error ?? "Couldn't resume that customer.");
+      } else if (json.newSubscription) {
+        setResumeLink(json);
+        if (tab && json.whatsappUrl) tab.location.href = json.whatsappUrl;
+        else tab?.close();
+      } else {
+        tab?.close();
+      }
+      await load();
+      onChanged();
+      return;
+    }
+    if (
+      !window.confirm(
+        `Pause ${data.customer.fullName}? Their PayFast subscription is cancelled so nothing is debited while paused. Resuming sends them a link for a new subscription.`
+      )
+    )
+      return;
     setActionBusy(true);
-    await fetch(`/api/owner/customers/${data.customer.pausedAt ? "resume" : "pause"}`, {
+    const res = await fetch("/api/owner/customers/pause", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ signupId: id }),
-    });
+    }).catch(() => null);
     setActionBusy(false);
+    if (!res || !res.ok) {
+      const json = res ? await res.json().catch(() => ({})) : {};
+      const message = json.error ?? "Couldn't pause that customer.";
+      setActionError(`Not paused. ${message}`);
+      window.alert(`${data.customer.fullName} was NOT paused.\n\n${message}`);
+    }
     await load();
     onChanged();
   }
@@ -151,14 +193,21 @@ export default function CustomerProfile({
 
   async function handleCancel() {
     if (!data) return;
-    if (!window.confirm(`Cancel ${data.customer.fullName}? This stops their schedule and billing.`)) return;
+    if (!window.confirm(`Cancel ${data.customer.fullName}? Their PayFast subscription is cancelled first, then their schedule stops.`)) return;
     setActionBusy(true);
-    await fetch("/api/owner/customers/cancel", {
+    setActionError(null);
+    const res = await fetch("/api/owner/customers/cancel", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ signupId: id }),
-    });
+    }).catch(() => null);
     setActionBusy(false);
+    if (!res || !res.ok) {
+      const json = res ? await res.json().catch(() => ({})) : {};
+      const message = json.error ?? "Couldn't cancel that customer.";
+      setActionError(`Not cancelled. ${message}`);
+      window.alert(`${data.customer.fullName} was NOT cancelled.\n\n${message}`);
+    }
     await load();
     onChanged();
   }
@@ -236,7 +285,13 @@ export default function CustomerProfile({
                   </p>
                 </div>
                 <span className="ml-3 shrink-0 rounded-lg bg-brand-50 px-2 py-1 text-xs font-semibold text-brand-700">
-                  {data.customer.pausedAt ? "Paused" : STATUS_LABELS[data.customer.paymentStatus]}
+                  {data.customer.pausedAt
+                    ? data.billing?.resumeRequestedAt
+                      ? "Resumed - unpaid"
+                      : "Paused"
+                    : data.billing?.paymentFailedFirstAt
+                      ? "Payment failed"
+                      : STATUS_LABELS[data.customer.paymentStatus]}
                 </span>
               </div>
               <a
@@ -309,7 +364,18 @@ export default function CustomerProfile({
                   </button>
                 )}
               </div>
-              {actionError && <p className="mt-2 text-sm text-red-600">{actionError}</p>}
+              {actionError && <p className="mt-2 break-words text-sm font-semibold text-red-700">{actionError}</p>}
+              {resumeLink && <LinkResult bundle={resumeLink} />}
+              {data.billing && (
+                <BillingBox
+                  signupId={id}
+                  billing={data.billing}
+                  onChanged={() => {
+                    load();
+                    onChanged();
+                  }}
+                />
+              )}
 
               {data.customer.paymentStatus === "booked" && (
                 <div className="mt-4 rounded-xl bg-brand-50 p-3">

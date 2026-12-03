@@ -1,25 +1,44 @@
 import { NextRequest, NextResponse } from "next/server";
-import { z } from "zod";
-import { isAuthorized } from "@/lib/owner-auth";
-import { resumeSignup } from "@/lib/db";
+import { readSignupId } from "@/lib/owner-route";
+import { createPaymentRequest, getSignup, requestResume, resumeSignup } from "@/lib/db";
+import { isSubscriberPlan } from "@/lib/plans";
+import { requestLinkBundle } from "@/lib/billing-links";
 
 export const runtime = "nodejs";
 
-const schema = z.object({ signupId: z.string().uuid() });
-
+/**
+ * Resume a paused customer.
+ *  - Their PayFast subscription was cancelled when they paused: resume on tap means they go into To be scheduled
+ *    marked unpaid (still off every route) and get a restart link for a new subscription. The first payment puts them
+ *    back on their route.
+ *  - EFT or cash, or a pause from before pausing cancelled the subscription at PayFast: just unpaused, as before.
+ */
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid request" }, { status: 400 });
+  const input = await readSignupId(req);
+  if (input instanceof NextResponse) return input;
+  const s = await getSignup(input.signupId);
+  if (!s) return NextResponse.json({ error: "Customer not found" }, { status: 404 });
+  if (!s.paused_at) return NextResponse.json({ error: "This customer is not paused." }, { status: 409 });
+  if (s.payfast_action_pending) {
+    return NextResponse.json({ error: "A cancel or pause is still waiting on PayFast. Sort that out first." }, { status: 409 });
   }
 
-  const parsed = schema.safeParse(body);
-  if (!parsed.success) return NextResponse.json({ error: "Missing signupId" }, { status: 400 });
+  const needsNewSubscription =
+    s.payment_method === "payfast" &&
+    isSubscriberPlan(s.plan) &&
+    (s.payfast_subscription_token === null || s.payfast_subscription_ended_at !== null);
 
-  await resumeSignup(parsed.data.signupId);
-  return NextResponse.json({ ok: true });
+  if (!needsNewSubscription) {
+    await resumeSignup(s.id);
+    return NextResponse.json({ ok: true, newSubscription: false });
+  }
+
+  if (!(await requestResume(s.id))) return NextResponse.json({ error: "Could not resume this customer." }, { status: 409 });
+  const request = await createPaymentRequest(s.id, "restart");
+  if (!request) return NextResponse.json({ error: "Could not make the restart link." }, { status: 500 });
+  return NextResponse.json({
+    ok: true,
+    newSubscription: true,
+    ...requestLinkBundle(req, request, { fullName: s.full_name, whatsappNumber: s.whatsapp_number }),
+  });
 }

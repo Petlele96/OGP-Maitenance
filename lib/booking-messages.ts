@@ -17,3 +17,23 @@ export function buildBookingMessage(option: ManualPaymentOption, fullName: strin
   const firstName = fullName.trim().split(/\s+/)[0] || fullName.trim();
   return BOOKING_MESSAGE_TEMPLATES[option].replace("{name}", firstName).replace("{link}", link ?? "");
 }
+
+/**
+ * Billing messages, in the same file so all customer wording is in one place. {name} is the first name and {link}
+ * the payment link.
+ *  - failed_payment: a one-off link after a monthly debit failed. The subscription itself carries on.
+ *  - restart: a link that starts a new subscription (after a resume, or when the old one is broken).
+ */
+export type BillingMessageKind = "failed_payment" | "restart";
+
+export const BILLING_MESSAGE_TEMPLATES: Record<BillingMessageKind, string> = {
+  failed_payment:
+    "Hi {name}, your yard service payment did not go through this month. Here is a link to pay it now: {link}. Your normal monthly debit continues as usual.",
+  restart:
+    "Hi {name}, OGP Services here. Here is your secure link to restart your yard service subscription: {link}. Your first payment is taken when you complete it, and it continues automatically after that.",
+};
+
+export function buildBillingMessage(kind: BillingMessageKind, fullName: string, link: string): string {
+  const firstName = fullName.trim().split(/\s+/)[0] || fullName.trim();
+  return BILLING_MESSAGE_TEMPLATES[kind].replace("{name}", firstName).replace("{link}", link);
+}

@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { buildDateChangedLink, buildWelcomeLink, buildWhatsAppChatLink } from "@/lib/site";
 import PaymentLinkActions from "./PaymentLinkActions";
+import { LinkResult, makeLinkAndOpenWhatsApp } from "./BillingPanels";
 
 export interface ToBeScheduledItem {
   id: string;
@@ -15,6 +16,8 @@ export interface ToBeScheduledItem {
   welcomed: boolean;
   trackingUrl: string;
   waitingDays: number;
+  /** Resumed after a pause, new subscription not paid yet: on no route. No date can be given until they pay. */
+  resumedUnpaid: boolean;
 }
 
 export interface PaymentDueItem {
@@ -83,6 +86,16 @@ export function ToBeScheduledPanel({ items, onChanged, onView }: { items: ToBeSc
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [unsent, setUnsent] = useState<Record<string, string>>({});
+  const [made, setMade] = useState<Record<string, Parameters<typeof LinkResult>[0]["bundle"]>>({});
+
+  async function resendRestart(c: ToBeScheduledItem) {
+    setBusyId(c.id);
+    setErrors((e) => ({ ...e, [c.id]: "" }));
+    const result = await makeLinkAndOpenWhatsApp("/api/owner/billing/send-restart", c.id);
+    setBusyId(null);
+    if (!result.ok) return setErrors((e) => ({ ...e, [c.id]: result.error }));
+    setMade((m) => ({ ...m, [c.id]: result.bundle }));
+  }
 
   async function assign(c: ToBeScheduledItem) {
     const date = dates[c.id];
@@ -151,14 +164,33 @@ export function ToBeScheduledPanel({ items, onChanged, onView }: { items: ToBeSc
                   {c.whatsappNumber}
                 </a>
               </p>
+              {c.resumedUnpaid && (
+                <p className="mt-1 rounded-md bg-red-600 px-2 py-1 text-xs font-black uppercase tracking-wide text-white">
+                  Unpaid - do not service. On no route until their new subscription is paid.
+                </p>
+              )}
               <p className="mt-1 flex flex-wrap gap-1.5 text-[11px] font-semibold">
                 <span className="rounded-md bg-brand-50 px-1.5 py-0.5 text-brand-700">
-                  {c.paid ? "Paid - active" : c.payAfterService ? "Pays after first service" : "Awaiting payment"}
+                  {c.resumedUnpaid ? "Resumed - waiting for payment" : c.paid ? "Paid - active" : c.payAfterService ? "Pays after first service" : "Awaiting payment"}
                 </span>
                 <span className={`rounded-md px-1.5 py-0.5 ${c.waitingDays >= 2 ? "bg-red-100 text-red-800" : "bg-brand-50 text-brand-700"}`}>
-                  {c.waitingDays === 0 ? "Booked today" : `Waiting ${c.waitingDays} day${c.waitingDays === 1 ? "" : "s"}`}
+                  {c.waitingDays === 0 ? (c.resumedUnpaid ? "Resumed today" : "Booked today") : `Waiting ${c.waitingDays} day${c.waitingDays === 1 ? "" : "s"}`}
                 </span>
               </p>
+              {c.resumedUnpaid ? (
+                <>
+                  <button
+                    onClick={() => resendRestart(c)}
+                    disabled={busyId === c.id}
+                    className="mt-2 w-full rounded-lg border-2 border-brand-500 px-3 py-2 text-sm font-semibold text-brand-700 disabled:opacity-50"
+                  >
+                    {busyId === c.id ? "Making link..." : "Send restart link again"}
+                  </button>
+                  {errors[c.id] && <p className="mt-1 text-xs text-red-700">{errors[c.id]}</p>}
+                  {made[c.id] && <LinkResult bundle={made[c.id]} />}
+                </>
+              ) : (
+              <>
               <div className="mt-2 flex items-center gap-2">
                 <input
                   type="date"
@@ -181,6 +213,8 @@ export function ToBeScheduledPanel({ items, onChanged, onView }: { items: ToBeSc
                 <a href={unsent[c.id]} target="_blank" rel="noopener noreferrer" className="mt-1 inline-block text-xs font-semibold text-brand-600 underline">
                   Date saved - tap to send the WhatsApp message
                 </a>
+              )}
+              </>
               )}
             </li>
           ))}

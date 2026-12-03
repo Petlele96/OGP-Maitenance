@@ -1,14 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyItn } from "@/lib/payfast";
 import {
+  getSignup,
   getSignupByMPaymentId,
+  getPaymentRequestById,
   activateSignup,
+  activateRestart,
   markSignupFailed,
   markPaymentFailed,
+  markPaymentRequestPaid,
+  clearPaymentFailed,
   cancelSignup,
   recordPayment,
+  holdPayment,
   bookOnceOffVisit,
+  billingStateOf,
+  controlStore,
 } from "@/lib/db";
+import { decideItn, type RequestKind } from "@/lib/billing-guard";
 import { PLANS, isPlanId, isSubscriberPlan } from "@/lib/plans";
 
 export const runtime = "nodejs";
@@ -19,10 +28,27 @@ function sourceIp(req: NextRequest): string | null {
   return null;
 }
 
+/** PayFast's ITN carries no documented failure-reason field, so take one if it is ever present and say so if not. */
+function failureReason(data: Record<string, string>): string {
+  const given = data.reason || data.status_reason || data.failure_reason;
+  return given ? `PayFast: ${given}` : "PayFast reported the debit as failed (no reason given)";
+}
+
+function customerStateLabel(state: ReturnType<typeof billingStateOf>): string {
+  if (state.status === "cancelled") return "cancelled";
+  if (state.status === "archived") return "archived";
+  if (state.pendingAction) return `${state.pendingAction} waiting on PayFast`;
+  if (state.paused) return "paused";
+  return state.status;
+}
+
 /**
- * PayFast notify_url. This is the ONLY place a signup is ever marked 'active' - the
- * return_url the browser lands on is just UX and is never trusted as proof of payment.
- * Returns non-2xx on any validation failure so PayFast retries the notification.
+ * PayFast notify_url. This is the ONLY place a signup is ever marked 'active' - the return_url the browser lands on
+ * is just UX and is never trusted as proof of payment. Returns non-2xx on any validation failure so PayFast retries.
+ *
+ * What happens is decided by decideItn (lib/billing-guard.ts) so the rules are unit tested. The one that matters
+ * most: money for a cancelled, paused or archived customer is recorded and held for the owner on the main dashboard -
+ * it never reactivates them.
  */
 export async function POST(req: NextRequest) {
   const rawBody = await req.text();
@@ -33,7 +59,9 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Missing m_payment_id" }, { status: 400 });
   }
 
-  const signup = await getSignupByMPaymentId(mPaymentId);
+  // A one-off or restart checkout uses its payment request id as m_payment_id. Everything else uses the signup id.
+  const request = await getPaymentRequestById(mPaymentId);
+  const signup = request ? await getSignup(request.signupId) : await getSignupByMPaymentId(mPaymentId);
   if (!signup || !isPlanId(signup.plan)) {
     return NextResponse.json({ error: "Unknown signup" }, { status: 404 });
   }
@@ -46,52 +74,66 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid notification", reasons: result.reasons }, { status: 400 });
   }
 
-  // PayFast's ITN payment_status is always one of exactly these four values (confirmed
-  // against PayFast's own official WooCommerce gateway plugin, which switches on
-  // lowercased 'complete' | 'failed' | 'pending' | 'cancelled' - there is no fifth value
-  // and no separate notification channel for subscription cancellation).
+  // A restart request that has already been paid is now just the customer's subscription: later debits on it are
+  // ordinary payments.
+  const requestKind: RequestKind = request ? (request.kind === "restart" && request.paidAt ? null : request.kind) : null;
+  const state = billingStateOf(signup);
   const paymentStatus = result.data.payment_status;
-  if (paymentStatus === "COMPLETE") {
-    const isFirstActivation = signup.start_date === null;
-    await activateSignup(signup.id, result.data.token ?? null);
-    const amount = Number.parseFloat(result.data.amount_gross ?? "");
-    if (Number.isFinite(amount)) {
-      await recordPayment(signup.id, amount, result.data.pf_payment_id ?? null, result.data.signature ?? "");
+  const action = decideItn(state, paymentStatus, requestKind);
+  const amount = Number.parseFloat(result.data.amount_gross ?? "");
+  const pfPaymentId = result.data.pf_payment_id ?? null;
+
+  async function record() {
+    if (Number.isFinite(amount)) await recordPayment(signup!.id, amount, pfPaymentId, result.data.signature ?? "");
+  }
+
+  switch (action) {
+    case "activate": {
+      const isFirstActivation = signup.start_date === null;
+      await activateSignup(signup.id, result.data.token ?? null);
+      await record();
+      if (isFirstActivation && !isSubscriberPlan(signup.plan)) await bookOnceOffVisit(signup.id);
+      break;
     }
-    if (isFirstActivation && !isSubscriberPlan(signup.plan)) {
-      await bookOnceOffVisit(signup.id);
-    }
-  } else if (paymentStatus === "FAILED") {
-    // A single recurring charge failing does NOT cancel the subscription - it stays
-    // 'active' (still on the /ops schedule) but shows up on the owner dashboard's
-    // chase list until a COMPLETE payment clears it.
-    if (signup.payment_status === "active") {
-      await markPaymentFailed(signup.id);
-    } else {
-      // markSignupFailed only touches still-'pending' rows, so a failed attempt against a
-      // 'booked' row (someone started but abandoned/declined a payment-link checkout) is
-      // deliberately a no-op here - they simply stay 'booked' and can be sent a fresh
-      // payment link, rather than being moved to a dead-end 'failed' state.
+    case "activate_restart":
+      await activateRestart(signup.id, result.data.token ?? null);
+      await record();
+      if (request) await markPaymentRequestPaid(request.id);
+      break;
+    case "settle_once_off":
+      await record();
+      await clearPaymentFailed(signup.id);
+      if (request) await markPaymentRequestPaid(request.id);
+      break;
+    case "hold_unexpected":
+      // Recorded (it is real money), never reactivated, and raised on the main dashboard until the owner acts.
+      await record();
+      await holdPayment(signup.id, Number.isFinite(amount) ? amount : plan.amount, pfPaymentId ?? result.data.signature ?? null, customerStateLabel(state));
+      console.error("PayFast ITN: payment received for a customer we must not bill - held for the owner", {
+        signupId: signup.id,
+        state: customerStateLabel(state),
+      });
+      break;
+    case "mark_failed":
+      // A failed debit does not cancel or archive anyone: they stay active and on the schedule, listed under
+      // Payment failed until a payment clears it.
+      await markPaymentFailed(signup.id, failureReason(result.data));
+      break;
+    case "fail_pending":
+      // Only touches a still-'pending' row (a first checkout that never completed).
       await markSignupFailed(signup.id);
-    }
-  } else if (paymentStatus === "PENDING") {
-    // Still processing (e.g. a slow EFT leg) - not a failure and not a cancellation.
-    // Leave the signup exactly as it is; PayFast will follow up with a COMPLETE or
-    // FAILED notification once it resolves. Just acknowledge so PayFast doesn't retry.
-  } else if (paymentStatus === "CANCELLED" && signup.payment_status === "active") {
-    // The only status that ends an active subscription - sent when the subscription is
-    // cancelled on PayFast's side (by the customer or the merchant).
-    await cancelSignup(signup.id);
-  } else if (signup.payment_status !== "active") {
-    await markSignupFailed(signup.id);
-  } else {
-    // An unrecognised payment_status against an active subscription - log it rather
-    // than guess. Never cancel or fail a paying customer based on a status we don't
-    // recognise.
-    console.error("PayFast ITN: unrecognised payment_status, no action taken", {
-      signupId: signup.id,
-      paymentStatus,
-    });
+      break;
+    case "cancel":
+      // Sent when the subscription is cancelled on PayFast's side (by the customer or the merchant). If the owner's
+      // pause was waiting on PayFast, this is the confirmation it was waiting for: finish the pause, not a cancel.
+      if (state.pendingAction === "pause") await controlStore.markPaused(signup.id, true);
+      else await cancelSignup(signup.id);
+      break;
+    case "ignore":
+      if (paymentStatus !== "PENDING") {
+        console.error("PayFast ITN: no action taken", { signupId: signup.id, paymentStatus, state: customerStateLabel(state) });
+      }
+      break;
   }
 
   return new NextResponse("OK", { status: 200 });
