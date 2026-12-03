@@ -1,13 +1,13 @@
 import { Pool } from "pg";
 import { randomUUID } from "node:crypto";
-import { PLANS, type PlanId, isSubscriberPlan } from "./plans";
+import { PLANS, type PlanId, isPlanId, isSubscriberPlan } from "./plans";
 import { groupByPhase } from "./sort";
 import { nextDebitDate } from "./billing";
 import { paymentDueDate, dueStatus, daysBetween, type PayAfterWhen } from "./payments";
 import { findIssueType, monthBounds, type IssueGps, type IssueStatus } from "./issues";
 import type { BookingSource } from "./manual-booking";
 import type { ManualPaymentOption } from "./booking-messages";
-import { billingBlockReason, type BillingState } from "./billing-guard";
+import { billingBlockReason, resubscribeBlockReason, type BillingState } from "./billing-guard";
 import type { ControlledCustomer, ControlStore } from "./subscription-control";
 import type { ReconLocal } from "./reconcile";
 import {
@@ -314,12 +314,11 @@ export interface PaymentLink {
 }
 
 /**
- * Issues (or re-issues) a 7-day payment link token for a booked customer - the "Send
- * payment link" button on the ops page calls this fresh every time, so a lost or expired
- * link is always replaceable rather than a dead end. Only ever touches a still-'booked'
- * row: once a customer is active, "resending" a link for them is a no-op (returns null).
- * Returns the bits the caller needs to build the WhatsApp message, so it doesn't need a
- * second lookup.
+ * The 7-day payment link for a booked customer. A customer has ONE link: while it is still valid, sending again
+ * re-sends that same link and gives it a fresh 7 days, so a message sent earlier never goes dead. (Each press used to
+ * make a new link and silently break the one already sent - "This payment link isn't valid".) Only an expired link
+ * is replaced. Only ever touches a still-'booked' row: once a customer is active, this is a no-op (returns null).
+ * Returns the bits the caller needs to build the WhatsApp message, so it doesn't need a second lookup.
  */
 export async function generatePaymentLink(signupId: string): Promise<PaymentLink | null> {
   const token = randomUUID();
@@ -331,7 +330,10 @@ export async function generatePaymentLink(signupId: string): Promise<PaymentLink
     plan: PlanId;
   }>(
     `update signups
-     set payment_link_token = $2,
+     set payment_link_token = case
+           when payment_link_token is not null and payment_link_expires_at > now() then payment_link_token
+           else $2
+         end,
          payment_link_expires_at = now() + interval '7 days',
          payment_link_sent_at = now(),
          updated_at = now()
@@ -3024,6 +3026,13 @@ export const controlStore: ControlStore = {
       [id, subscriptionStopped]
     );
   },
+  async markSubscriptionEnded(id) {
+    await getPool().query(
+      `update signups set payfast_subscription_ended_at = coalesce(payfast_subscription_ended_at, now()), updated_at = now()
+       where id = $1`,
+      [id]
+    );
+  },
   async flagFailed(id, action, error) {
     await getPool().query(
       `update signups
@@ -3086,14 +3095,32 @@ function toPaymentRequest(r: {
   };
 }
 
-/** A fresh 7-day link. The amount is the plan price, which is what the PayFast notification is checked against. */
+const PAYMENT_REQUEST_COLUMNS = "id, signup_id, kind, token, amount::text, expires_at::text, paid_at::text";
+
+/**
+ * The 7-day link for a one-off payment or a (re)started subscription. The amount is the plan price, which is what the
+ * PayFast notification is checked against. Like the booked payment link, sending again re-sends the same link with a
+ * fresh 7 days instead of breaking the one already sent.
+ */
 export async function createPaymentRequest(signupId: string, kind: PaymentRequestKind): Promise<PaymentRequest | null> {
   const signup = await getSignup(signupId);
   if (!signup || !isSubscriberPlan(signup.plan)) return null;
-  const { rows } = await getPool().query(
+  const pool = getPool();
+  const { rows: reused } = await pool.query(
+    `update payment_requests set expires_at = now() + interval '7 days'
+     where id = (
+       select id from payment_requests
+       where signup_id = $1 and kind = $2 and paid_at is null and expires_at > now()
+       order by created_at desc limit 1
+     )
+     returning ${PAYMENT_REQUEST_COLUMNS}`,
+    [signupId, kind]
+  );
+  if (reused[0]) return toPaymentRequest(reused[0]);
+  const { rows } = await pool.query(
     `insert into payment_requests (signup_id, kind, token, amount, expires_at)
      values ($1, $2, $3, $4, now() + interval '7 days')
-     returning id, signup_id, kind, token, amount::text, expires_at::text, paid_at::text`,
+     returning ${PAYMENT_REQUEST_COLUMNS}`,
     [signupId, kind, randomUUID(), PLANS[signup.plan].amount]
   );
   return toPaymentRequest(rows[0]);
@@ -3101,7 +3128,7 @@ export async function createPaymentRequest(signupId: string, kind: PaymentReques
 
 export async function getPaymentRequestByToken(token: string): Promise<PaymentRequest | null> {
   const { rows } = await getPool().query(
-    "select id, signup_id, kind, token, amount::text, expires_at::text, paid_at::text from payment_requests where token = $1",
+    `select ${PAYMENT_REQUEST_COLUMNS} from payment_requests where token = $1`,
     [token]
   );
   return rows[0] ? toPaymentRequest(rows[0]) : null;
@@ -3111,7 +3138,7 @@ export async function getPaymentRequestByToken(token: string): Promise<PaymentRe
 export async function getPaymentRequestById(id: string): Promise<PaymentRequest | null> {
   if (!/^[0-9a-f-]{36}$/i.test(id)) return null;
   const { rows } = await getPool().query(
-    "select id, signup_id, kind, token, amount::text, expires_at::text, paid_at::text from payment_requests where id = $1",
+    `select ${PAYMENT_REQUEST_COLUMNS} from payment_requests where id = $1`,
     [id]
   );
   return rows[0] ? toPaymentRequest(rows[0]) : null;
@@ -3131,11 +3158,20 @@ export async function clearPaymentFailed(signupId: string): Promise<void> {
   );
 }
 
-/** A new subscription is live: store its token, clear the ended marker, failure flags and any pause. */
+/**
+ * A new subscription is live: store its token, clear the ended marker, failure flags and any pause. PayFast's default
+ * applies - the day they paid is their monthly debit date - so the subscription now counts from today (next debit,
+ * Subscriptions tab), not from their old subscription's date.
+ */
 export async function activateRestart(signupId: string, token: string | null): Promise<void> {
   const row = await getSignup(signupId);
+  // A new token replaces the old one outright (activateSignup only fills an empty one).
+  if (token) await getPool().query("update signups set payfast_subscription_token = $2 where id = $1", [signupId, token]);
   await activateSignup(signupId, token);
-  await getPool().query("update signups set payfast_subscription_ended_at = null where id = $1", [signupId]);
+  await getPool().query(
+    "update signups set payfast_subscription_ended_at = null, start_date = (now() at time zone 'Africa/Johannesburg')::date where id = $1",
+    [signupId]
+  );
   if (row?.paused_at) await completeResume(signupId);
 }
 
@@ -3230,50 +3266,95 @@ export interface PaymentFailedCustomer {
   houseNumber: string;
   phase: number | null;
   whatsappNumber: string;
-  /** What they owe: one billing period at their plan price. */
+  /** One billing period at their plan price. */
   amount: number;
+  /**
+   * failed: PayFast reported the debit failed. not_debited: their PayFast subscription is cancelled (by us for a
+   * re-subscribe, or at PayFast), so nothing will be debited. overdue: no PayFast payment arrived when due and PayFast
+   * never said why - a declined card often looks like this.
+   */
+  kind: "failed" | "not_debited" | "overdue";
+  /** When it went wrong: the first failure, the cancel, or the missed due date. */
   firstFailedOn: string;
   daysSince: number;
   reason: string | null;
+  /** Latest one-off or re-subscribe link made for them. */
   lastLinkSentAt: string | null;
 }
 
-/** Active customers whose PayFast debit failed and has not been settled. Never archived automatically. */
+/**
+ * Active PayFast customers who are not being paid for: a failed debit, a cancelled subscription, or a payment that
+ * never arrived. Never archived automatically. Each needs the owner: a one-off link for what they owe, and/or
+ * Re-subscribe for a working subscription.
+ */
 export async function getPaymentFailedCustomers(): Promise<PaymentFailedCustomer[]> {
-  const { rows } = await getPool().query<{
+  type Row = {
     id: string;
     full_name: string;
     house_number: string;
     phase: number | null;
     whatsapp_number: string;
     plan: PlanId;
+    kind: PaymentFailedCustomer["kind"];
     first_failed_on: string;
     days_since: number;
     reason: string | null;
     last_link_sent_at: string | null;
-  }>(
-    `select s.id, s.full_name, s.house_number, s.phase, s.whatsapp_number, s.plan,
-            (coalesce(s.payment_failed_first_at, s.last_payment_failed_at) at time zone 'Africa/Johannesburg')::date::text as first_failed_on,
-            ((now() at time zone 'Africa/Johannesburg')::date
-              - (coalesce(s.payment_failed_first_at, s.last_payment_failed_at) at time zone 'Africa/Johannesburg')::date) as days_since,
-            s.payment_failed_reason as reason,
-            (select max(r.created_at)::text from payment_requests r where r.signup_id = s.id and r.kind = 'once_off') as last_link_sent_at
+  };
+  const columns = `s.id, s.full_name, s.house_number, s.phase, s.whatsapp_number, s.plan,
+            (select max(r.created_at)::text from payment_requests r where r.signup_id = s.id) as last_link_sent_at`;
+  const today = "(now() at time zone 'Africa/Johannesburg')::date";
+  const { rows } = await getPool().query<Row>(
+    `select ${columns},
+            case when s.last_payment_failed_at is not null then 'failed' else 'not_debited' end as kind,
+            (coalesce(s.payment_failed_first_at, s.last_payment_failed_at, s.payfast_subscription_ended_at)
+              at time zone 'Africa/Johannesburg')::date::text as first_failed_on,
+            (${today} - (coalesce(s.payment_failed_first_at, s.last_payment_failed_at, s.payfast_subscription_ended_at)
+              at time zone 'Africa/Johannesburg')::date) as days_since,
+            s.payment_failed_reason as reason
      from signups s
-     where s.payment_status = 'active' and s.last_payment_failed_at is not null
-     order by coalesce(s.payment_failed_first_at, s.last_payment_failed_at) asc`
+     where s.payment_status = 'active'
+       and (s.last_payment_failed_at is not null
+            or (s.payment_method = 'payfast' and s.plan <> 'once-off' and s.paused_at is null
+                and s.payfast_subscription_ended_at is not null))`
   );
-  return rows.map((r) => ({
-    id: r.id,
-    fullName: r.full_name,
-    houseNumber: r.house_number,
-    phase: r.phase,
-    whatsappNumber: r.whatsapp_number,
-    amount: PLANS[r.plan]?.amount ?? 0,
-    firstFailedOn: r.first_failed_on,
-    daysSince: Number(r.days_since),
-    reason: r.reason,
-    lastLinkSentAt: r.last_link_sent_at,
-  }));
+  const listed = new Set(rows.map((r) => r.id));
+  const overdue = (await getFailedOrOverdueCustomers()).filter((c) => c.status === "overdue" && !listed.has(c.id));
+  if (overdue.length > 0) {
+    const daysLate = new Map(overdue.map((c) => [c.id, c.daysLate]));
+    const { rows: overdueRows } = await getPool().query<Row>(
+      `select ${columns}, 'overdue' as kind, null as first_failed_on, 0 as days_since, null as reason
+       from signups s
+       where s.id = any($1::uuid[]) and s.payment_method = 'payfast' and s.plan <> 'once-off'`,
+      [overdue.map((c) => c.id)]
+    );
+    for (const r of overdueRows) {
+      const late = daysLate.get(r.id) ?? 0;
+      const due = new Date(`${toDateKey(nowInJohannesburg())}T00:00:00Z`);
+      due.setUTCDate(due.getUTCDate() - late);
+      rows.push({
+        ...r,
+        first_failed_on: due.toISOString().slice(0, 10),
+        days_since: late,
+        reason: "No PayFast payment arrived when it was due. PayFast has not said why - a declined card often looks like this.",
+      });
+    }
+  }
+  return rows
+    .map((r) => ({
+      id: r.id,
+      fullName: r.full_name,
+      houseNumber: r.house_number,
+      phase: r.phase,
+      whatsappNumber: r.whatsapp_number,
+      amount: PLANS[r.plan]?.amount ?? 0,
+      kind: r.kind,
+      firstFailedOn: r.first_failed_on,
+      daysSince: Number(r.days_since),
+      reason: r.reason,
+      lastLinkSentAt: r.last_link_sent_at,
+    }))
+    .sort((a, b) => (a.firstFailedOn < b.firstFailedOn ? -1 : a.firstFailedOn > b.firstFailedOn ? 1 : 0));
 }
 
 export interface PendingPayfastAction {
@@ -3320,6 +3401,10 @@ export interface BillingDetails {
   heldPayments: HeldPayment[];
   /** A restart link can be sent: an active PayFast customer whose subscription is broken, ended, or waiting on a resume. */
   canRestart: boolean;
+  /** Why Re-subscribe is not available, or null when it is. */
+  resubscribeBlockReason: string | null;
+  /** Their plan price - what a re-subscribe takes at checkout. */
+  planAmount: number;
 }
 
 export async function getBillingDetails(id: string): Promise<BillingDetails | null> {
@@ -3342,6 +3427,8 @@ export async function getBillingDetails(id: string): Promise<BillingDetails | nu
     paymentFailedReason: s.payment_failed_reason,
     heldPayments: await getUnresolvedHeldPayments(id),
     canRestart: subscriber && s.payment_status === "active" && blockReason === null && (broken || s.resume_requested_at !== null),
+    resubscribeBlockReason: resubscribeBlockReason({ ...state, plan: s.plan, paymentMethod: s.payment_method }),
+    planAmount: isPlanId(s.plan) ? PLANS[s.plan].amount : 0,
   };
 }
 

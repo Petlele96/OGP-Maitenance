@@ -7,7 +7,10 @@
  *    production) and does not call getPayFastConfig() or appApiConfig(). If any sandbox variable is missing it stops.
  *    There is no fallback.
  *  - It refuses the shared public sandbox merchant (10000100), and refuses a merchant ID that matches the app's own
- *    PAYFAST_MERCHANT_ID in the environment or in .env.vercel.pulled (the values pulled from Vercel).
+ *    PAYFAST_MERCHANT_ID in the environment or in .env.vercel.pulled. NOTE: Vercel does not download secret values,
+ *    so .env.vercel.pulled has the PayFast values blank and that one comparison usually has nothing to compare - the
+ *    protections that always hold are the two below and above: only PAYFAST_SANDBOX_* is read, and only
+ *    sandbox.payfast.co.za is ever contacted (a sandbox host cannot touch live subscriptions).
  *  - Every request URL is checked to be https://sandbox.payfast.co.za before it is sent. Anything else stops the run.
  *
  * Usage:

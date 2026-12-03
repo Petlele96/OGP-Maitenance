@@ -10,6 +10,8 @@ type Status = "loading" | "redirecting" | "error";
 export default function PayPage({ params }: { params: { token: string } }) {
   const [status, setStatus] = useState<Status>("loading");
   const [error, setError] = useState<string | null>(null);
+  // If the automatic jump to PayFast has not happened after a few seconds (some in-app browsers hold it), a button.
+  const [showContinue, setShowContinue] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
 
   useEffect(() => {
@@ -40,6 +42,9 @@ export default function PayPage({ params }: { params: { token: string } }) {
           form.appendChild(input);
         }
         form.submit();
+        setTimeout(() => {
+          if (!cancelled) setShowContinue(true);
+        }, 4000);
       } catch {
         if (!cancelled) {
           setError("Could not reach the server. Check your connection and try again.");
@@ -62,6 +67,19 @@ export default function PayPage({ params }: { params: { token: string } }) {
           <div className="mb-4 h-10 w-10 animate-spin rounded-full border-4 border-brand-200 border-t-brand-600" />
           <h1 className="text-xl font-bold text-brand-900">Taking you to secure payment...</h1>
           <p className="mt-2 text-sm text-brand-700">Please don&apos;t close this page.</p>
+          {status === "redirecting" && showContinue && (
+            <button
+              onClick={() => formRef.current?.submit()}
+              className="mt-6 rounded-xl bg-brand-600 px-5 py-3 text-sm font-semibold text-white"
+            >
+              Continue to secure payment
+            </button>
+          )}
+          <noscript>
+            <p className="mt-4 text-sm font-semibold text-red-700">
+              This page needs JavaScript to take you to PayFast. Please open the link in your phone&apos;s browser.
+            </p>
+          </noscript>
         </>
       ) : (
         <>

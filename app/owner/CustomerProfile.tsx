@@ -4,7 +4,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { buildWhatsAppChatLink, buildDateChangedLink } from "@/lib/site";
 import PaymentLinkActions from "./PaymentLinkActions";
 import BillingBox, { type BillingDetails } from "./BillingBox";
-import { LinkResult } from "./BillingPanels";
+import { LinkResult, postPayfastStop } from "./BillingPanels";
 import { sourceLabel } from "@/lib/manual-booking";
 import { AWAITING_PAYMENT_FLAG_DAYS, type SkipOrMoveReason } from "@/lib/schedule";
 import {
@@ -149,17 +149,11 @@ export default function CustomerProfile({
     )
       return;
     setActionBusy(true);
-    const res = await fetch("/api/owner/customers/pause", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ signupId: id }),
-    }).catch(() => null);
+    const paused = await postPayfastStop("/api/owner/customers/pause", id, data.customer.fullName);
     setActionBusy(false);
-    if (!res || !res.ok) {
-      const json = res ? await res.json().catch(() => ({})) : {};
-      const message = json.error ?? "Couldn't pause that customer.";
-      setActionError(`Not paused. ${message}`);
-      window.alert(`${data.customer.fullName} was NOT paused.\n\n${message}`);
+    if (!paused.ok) {
+      setActionError(`Not paused. ${paused.error}`);
+      window.alert(`${data.customer.fullName} was NOT paused.\n\n${paused.error}`);
     }
     await load();
     onChanged();
@@ -196,17 +190,11 @@ export default function CustomerProfile({
     if (!window.confirm(`Cancel ${data.customer.fullName}? Their PayFast subscription is cancelled first, then their schedule stops.`)) return;
     setActionBusy(true);
     setActionError(null);
-    const res = await fetch("/api/owner/customers/cancel", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ signupId: id }),
-    }).catch(() => null);
+    const cancelled = await postPayfastStop("/api/owner/customers/cancel", id, data.customer.fullName);
     setActionBusy(false);
-    if (!res || !res.ok) {
-      const json = res ? await res.json().catch(() => ({})) : {};
-      const message = json.error ?? "Couldn't cancel that customer.";
-      setActionError(`Not cancelled. ${message}`);
-      window.alert(`${data.customer.fullName} was NOT cancelled.\n\n${message}`);
+    if (!cancelled.ok) {
+      setActionError(`Not cancelled. ${cancelled.error}`);
+      window.alert(`${data.customer.fullName} was NOT cancelled.\n\n${cancelled.error}`);
     }
     await load();
     onChanged();
@@ -369,6 +357,7 @@ export default function CustomerProfile({
               {data.billing && (
                 <BillingBox
                   signupId={id}
+                  fullName={data.customer.fullName}
                   billing={data.billing}
                   onChanged={() => {
                     load();

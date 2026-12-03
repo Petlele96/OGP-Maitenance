@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { buildWelcomeLink, buildChaseLink, buildWhatsAppChatLink } from "@/lib/site";
 import { AWAITING_PAYMENT_FLAG_DAYS, type SkipOrMoveReason } from "@/lib/schedule";
 import ScheduleTab from "./ScheduleTab";
@@ -188,9 +188,33 @@ export default function OwnerPage() {
     loadDashboard();
   }, [loadDashboard]);
 
+  // The lists are read fresh on every switch to the Dashboard or Customers tab, and whenever the page comes back into
+  // view - a phone keeps this tab open for days, and without this a booking made on the website (or on another screen)
+  // never appeared until a full reload.
+  const lastRefresh = useRef(0);
   useEffect(() => {
-    if (authState === "authenticated" && tab === "customers" && !customers) loadCustomers();
-  }, [authState, tab, customers, loadCustomers]);
+    if (authState !== "authenticated") return;
+    if (tab === "dashboard") loadDashboard();
+    if (tab === "customers") loadCustomers();
+    lastRefresh.current = Date.now();
+  }, [authState, tab, loadDashboard, loadCustomers]);
+
+  useEffect(() => {
+    function refreshIfBack() {
+      if (document.visibilityState !== "visible" || authState !== "authenticated") return;
+      // Coming back fires both events - one refresh is enough.
+      if (Date.now() - lastRefresh.current < 5000) return;
+      lastRefresh.current = Date.now();
+      loadDashboard();
+      if (tab === "customers") loadCustomers();
+    }
+    document.addEventListener("visibilitychange", refreshIfBack);
+    window.addEventListener("focus", refreshIfBack);
+    return () => {
+      document.removeEventListener("visibilitychange", refreshIfBack);
+      window.removeEventListener("focus", refreshIfBack);
+    };
+  }, [authState, tab, loadDashboard, loadCustomers]);
 
   useEffect(() => {
     if (authState === "authenticated" && tab === "messages") loadMessages();

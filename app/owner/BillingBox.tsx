@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { LinkResult, makeLinkAndOpenWhatsApp, type HeldPaymentItem } from "./BillingPanels";
+import { LinkResult, ResubscribeAction, makeLinkAndOpenWhatsApp, postPayfastStop, type HeldPaymentItem } from "./BillingPanels";
 
 export interface BillingDetails {
   blockReason: string | null;
@@ -15,6 +15,8 @@ export interface BillingDetails {
   paymentFailedReason: string | null;
   heldPayments: HeldPaymentItem[];
   canRestart: boolean;
+  resubscribeBlockReason: string | null;
+  planAmount: number;
 }
 
 type Bundle = Parameters<typeof LinkResult>[0]["bundle"];
@@ -26,10 +28,12 @@ function shortDate(iso: string): string {
 /** The billing side of a customer record: anything PayFast-related that needs the owner, and what they can do. */
 export default function BillingBox({
   signupId,
+  fullName,
   billing,
   onChanged,
 }: {
   signupId: string;
+  fullName: string;
   billing: BillingDetails;
   onChanged: () => void;
 }) {
@@ -40,20 +44,13 @@ export default function BillingBox({
   async function retry() {
     setBusy("retry");
     setError(null);
-    try {
-      const res = await fetch("/api/owner/customers/retry-payfast", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ signupId }),
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) setError(json.error ?? "PayFast did not confirm.");
-    } catch {
-      setError("No connection - nothing was changed.");
-    }
+    const result = await postPayfastStop("/api/owner/customers/retry-payfast", signupId, fullName);
+    if (!result.ok) setError(result.error);
     setBusy(null);
     onChanged();
   }
+
+  const canResubscribe = billing.resubscribeBlockReason === null && !billing.resumeRequestedAt;
 
   async function link(kind: "once-off" | "restart") {
     setBusy(kind);
@@ -71,6 +68,7 @@ export default function BillingBox({
     billing.heldPayments.length === 0 &&
     !billing.resumeRequestedAt &&
     !billing.canRestart &&
+    !canResubscribe &&
     !billing.subscriptionEndedAt;
   if (nothingToShow) return null;
 
@@ -90,7 +88,7 @@ export default function BillingBox({
           </p>
           {billing.actionError && <p className="mt-1 break-words text-xs text-amber-900">{billing.actionError}</p>}
           <button onClick={retry} disabled={busy !== null} className="mt-2 rounded-lg bg-amber-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60">
-            {busy === "retry" ? "Trying PayFast..." : "Try PayFast again"}
+            {busy === "retry" ? "Working..." : `Finish the ${billing.pendingAction}`}
           </button>
         </div>
       )}
@@ -110,7 +108,7 @@ export default function BillingBox({
             disabled={busy !== null || billing.blockReason !== null}
             className="mt-2 rounded-lg bg-brand-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60"
           >
-            {busy === "once-off" ? "Making link..." : "Send payment link"}
+            {busy === "once-off" ? "Making link..." : "Send one-off payment link"}
           </button>
         </div>
       )}
@@ -119,14 +117,23 @@ export default function BillingBox({
         <p className="text-xs text-brand-500">PayFast subscription cancelled {shortDate(billing.subscriptionEndedAt)}.</p>
       )}
 
-      {billing.canRestart && (
+      {/* Resumed after a pause: their restart link. Everyone else: Re-subscribe, with a start date. */}
+      {billing.canRestart && billing.resumeRequestedAt && (
         <button
           onClick={() => link("restart")}
           disabled={busy !== null}
           className="self-start rounded-lg border-2 border-brand-500 px-4 py-2.5 text-sm font-semibold text-brand-700 disabled:opacity-60"
         >
-          {busy === "restart" ? "Making link..." : billing.resumeRequestedAt ? "Send restart link again" : "Restart subscription"}
+          {busy === "restart" ? "Making link..." : "Send restart link again"}
         </button>
+      )}
+      {canResubscribe && (
+        <ResubscribeAction
+          signupId={signupId}
+          fullName={fullName}
+          amount={billing.planAmount}
+          onDone={onChanged}
+        />
       )}
 
       {error && <p className="break-words text-sm text-red-700">{error}</p>}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { buildReminderLink, buildWhatsAppChatLink, buildDateChangedLink } from "@/lib/site";
 import type { PlanId } from "@/lib/plans";
 import DayRoute, { type MovedInfo } from "./DayRoute";
@@ -146,12 +146,37 @@ export default function OpsPage() {
     loadOverdue();
   }, [loadOverdue]);
 
+  // Read fresh on every switch to a view, and whenever the page comes back into view - a phone keeps this tab open
+  // for days, and the Booked list used to load once and never change, so new bookings never showed until logout.
+  const lastRefresh = useRef(0);
+  const loadView = useCallback(
+    (v: ViewMode) => {
+      lastRefresh.current = Date.now();
+      if (v === "tomorrow") loadTomorrow();
+      if (v === "week") loadWeek();
+      if (v === "booked") loadBooked();
+    },
+    [loadTomorrow, loadWeek, loadBooked]
+  );
+
   useEffect(() => {
-    if (authState !== "authenticated") return;
-    if (view === "tomorrow" && !tomorrow) loadTomorrow();
-    if (view === "week" && !week) loadWeek();
-    if (view === "booked" && !booked) loadBooked();
-  }, [authState, view, tomorrow, week, booked, loadTomorrow, loadWeek, loadBooked]);
+    if (authState === "authenticated") loadView(view);
+  }, [authState, view, loadView]);
+
+  useEffect(() => {
+    function refreshIfBack() {
+      if (document.visibilityState !== "visible" || authState !== "authenticated") return;
+      if (Date.now() - lastRefresh.current < 5000) return;
+      loadOverdue();
+      loadView(view);
+    }
+    document.addEventListener("visibilitychange", refreshIfBack);
+    window.addEventListener("focus", refreshIfBack);
+    return () => {
+      document.removeEventListener("visibilitychange", refreshIfBack);
+      window.removeEventListener("focus", refreshIfBack);
+    };
+  }, [authState, view, loadView, loadOverdue]);
 
   async function handleLogin(e: FormEvent) {
     e.preventDefault();

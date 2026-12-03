@@ -9,14 +9,18 @@ export function siteUrl(req: NextRequest): string {
   return req.nextUrl.origin;
 }
 
-/** The /pay link for a one-off or restart request, its message, and the wa.me link that opens WhatsApp with both. */
+/**
+ * The /pay link for a one-off or restart request, its message, and the wa.me link that opens WhatsApp with both.
+ * Re-subscribe uses the same restart link with its own message (messageKind "resubscribe").
+ */
 export function requestLinkBundle(
   req: NextRequest,
   request: PaymentRequest,
-  customer: { fullName: string; whatsappNumber: string }
+  customer: { fullName: string; whatsappNumber: string },
+  messageKind?: BillingMessageKind
 ): { payUrl: string; message: string; whatsappUrl: string | null; expiresAt: string } {
   const payUrl = `${siteUrl(req)}/pay/${request.token}`;
-  const kind: BillingMessageKind = request.kind === "once_off" ? "failed_payment" : "restart";
+  const kind: BillingMessageKind = messageKind ?? (request.kind === "once_off" ? "failed_payment" : "restart");
   const message = buildBillingMessage(kind, customer.fullName, payUrl);
   return { payUrl, message, whatsappUrl: buildWaMeUrl(customer.whatsappNumber, message), expiresAt: request.expiresAt };
 }

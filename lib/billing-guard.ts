@@ -48,14 +48,30 @@ export type ItnAction =
   | "mark_failed"
   /** A first payment that never went through (still pending): the existing pending -> failed rule. */
   | "fail_pending"
-  /** PayFast says the subscription was cancelled at their end. */
-  | "cancel"
+  /**
+   * PayFast says the subscription was cancelled at their end. It never cancels the customer by itself: a cancel or
+   * pause the owner started is finished, and otherwise the subscription is only marked ended - the customer stays as
+   * they are and shows in Payment failed (not being debited) for the owner to decide. The owner often cancels an old
+   * subscription in PayFast's dashboard by hand before re-subscribing the customer, and that must not cancel them.
+   */
+  | "subscription_ended"
   | "ignore";
 
 export type RequestKind = "once_off" | "restart" | null;
 
-export function decideItn(s: BillingState, payfastStatus: string, requestKind: RequestKind): ItnAction {
+export interface ItnContext {
+  /**
+   * The notification is about a PayFast subscription that is not the customer's current one (its token differs from
+   * the token we hold) - an old subscription replaced by a re-subscribe. It never changes the customer.
+   */
+  staleSubscription?: boolean;
+}
+
+export function decideItn(s: BillingState, payfastStatus: string, requestKind: RequestKind, ctx: ItnContext = {}): ItnAction {
   const blocked = billingBlockReason(s) !== null;
+
+  // An old, replaced subscription: money from it is held for the owner, anything else from it is ignored.
+  if (ctx.staleSubscription && requestKind !== "restart") return payfastStatus === "COMPLETE" ? "hold_unexpected" : "ignore";
 
   if (payfastStatus === "COMPLETE") {
     if (blocked) return "hold_unexpected";
@@ -77,11 +93,26 @@ export function decideItn(s: BillingState, payfastStatus: string, requestKind: R
     return "ignore";
   }
 
-  if (payfastStatus === "CANCELLED" && s.status === "active") return "cancel";
+  if (payfastStatus === "CANCELLED" && s.status === "active") return "subscription_ended";
 
   // Unchanged from before: any other outcome on a first payment that never completed fails it.
   if (s.status === "pending") return "fail_pending";
 
   // Anything unrecognised on anyone else: never change a customer on a status we do not act on.
   return "ignore";
+}
+
+export interface ResubscribeCandidate extends BillingState {
+  plan: string;
+  paymentMethod: string;
+}
+
+/** Why this customer cannot be re-subscribed, or null when they can: an active monthly or annual PayFast customer. */
+export function resubscribeBlockReason(c: ResubscribeCandidate): string | null {
+  const blocked = billingBlockReason(c);
+  if (blocked) return blocked;
+  if (c.status !== "active") return "Only an active customer can be re-subscribed.";
+  if (c.plan !== "monthly" && c.plan !== "annual") return "Re-subscribe is for monthly and annual plans.";
+  if (c.paymentMethod !== "payfast") return "This customer pays by EFT or cash, not PayFast.";
+  return null;
 }

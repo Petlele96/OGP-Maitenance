@@ -10,7 +10,6 @@ import {
   markPaymentFailed,
   markPaymentRequestPaid,
   clearPaymentFailed,
-  cancelSignup,
   recordPayment,
   holdPayment,
   bookOnceOffVisit,
@@ -79,7 +78,12 @@ export async function POST(req: NextRequest) {
   const requestKind: RequestKind = request ? (request.kind === "restart" && request.paidAt ? null : request.kind) : null;
   const state = billingStateOf(signup);
   const paymentStatus = result.data.payment_status;
-  const action = decideItn(state, paymentStatus, requestKind);
+  // A notification from an old subscription - one replaced by a re-subscribe - carries the old token. It must never
+  // change the customer (a late "cancelled" for the old one would otherwise undo the new one).
+  const itnToken = result.data.token || null;
+  const staleSubscription =
+    itnToken !== null && signup.payfast_subscription_token !== null && itnToken !== signup.payfast_subscription_token;
+  const action = decideItn(state, paymentStatus, requestKind, { staleSubscription });
   const amount = Number.parseFloat(result.data.amount_gross ?? "");
   const pfPaymentId = result.data.pf_payment_id ?? null;
 
@@ -108,7 +112,12 @@ export async function POST(req: NextRequest) {
     case "hold_unexpected":
       // Recorded (it is real money), never reactivated, and raised on the main dashboard until the owner acts.
       await record();
-      await holdPayment(signup.id, Number.isFinite(amount) ? amount : plan.amount, pfPaymentId ?? result.data.signature ?? null, customerStateLabel(state));
+      await holdPayment(
+        signup.id,
+        Number.isFinite(amount) ? amount : plan.amount,
+        pfPaymentId ?? result.data.signature ?? null,
+        staleSubscription ? "on an old PayFast subscription that was replaced" : customerStateLabel(state)
+      );
       console.error("PayFast ITN: payment received for a customer we must not bill - held for the owner", {
         signupId: signup.id,
         state: customerStateLabel(state),
@@ -123,11 +132,14 @@ export async function POST(req: NextRequest) {
       // Only touches a still-'pending' row (a first checkout that never completed).
       await markSignupFailed(signup.id);
       break;
-    case "cancel":
-      // Sent when the subscription is cancelled on PayFast's side (by the customer or the merchant). If the owner's
-      // pause was waiting on PayFast, this is the confirmation it was waiting for: finish the pause, not a cancel.
-      if (state.pendingAction === "pause") await controlStore.markPaused(signup.id, true);
-      else await cancelSignup(signup.id);
+    case "subscription_ended":
+      // The subscription was cancelled on PayFast's side (by the customer, or by the owner in PayFast's dashboard).
+      // A cancel or pause the owner started is finished. Otherwise the customer is NOT cancelled: the subscription is
+      // marked ended and they show under Payment failed (not being debited), for the owner to decide - the owner
+      // cancels an old subscription by hand before re-subscribing a customer, and that must not cancel them.
+      if (state.pendingAction === "cancel") await controlStore.markCancelled(signup.id, true);
+      else if (state.pendingAction === "pause" || state.paused) await controlStore.markPaused(signup.id, true);
+      else await controlStore.markSubscriptionEnded(signup.id);
       break;
     case "ignore":
       if (paymentStatus !== "PENDING") {
